@@ -1,0 +1,170 @@
+<all_user_request>
+claude code에서 OpenRouter 기반의 모델을 추가하고 Claude 모델들과 병행하여 이용함으로써 특정 상황에서의 비용을 줄이거나,
+아예 claude code에서 Open Router 모델, Claude 모델을 자유롭게 스위칭 할수있었으면 좋겠습니다.
+유효한 방법이 있는지 **증거/근거 기반으로만**조사해주세요.
+
+클로드 코드의 Opus 모델을 어드바이저로 쓰고, OpenRouter의 모델을 실제 수행 모델으로 쓰고싶습니다.
+이러한 방법을 구현 가능한지 여부를 조사해주세요.
+
+</all_user_request>
+
+<all_llm_responce>
+충분한 근거가 수집되었습니다. 공식 문서와 실증 자료를 바탕으로 정리합니다.
+
+***
+
+**결론: Claude Code에서 OpenRouter 모델을 연동하고 자유롭게 스위칭하는 것은 실제로 가능합니다.** 단, 방법마다 지원 범위와 안정성이 다릅니다.
+
+## 방법 1: ANTHROPIC_BASE_URL 환경변수 (공식 지원)
+
+가장 직접적인 방법으로, Claude Code 공식 문서에 `ANTHROPIC_BASE_URL`이 **"프록시나 게이트웨이를 통해 요청을 라우팅하기 위해 API 엔드포인트를 오버라이드한다"**고 명시되어 있습니다. OpenRouter가 Anthropic Messages API와 호환되는 엔드포인트를 공식적으로 제공하므로, 아래 설정만으로 연동됩니다: [aiengineerguide](https://aiengineerguide.com/til/openrouter-models-in-claude-code/)
+
+```bash
+export ANTHROPIC_BASE_URL="https://openrouter.ai/api"
+export ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY"
+export ANTHROPIC_API_KEY=""   # 반드시 명시적으로 비워야 충돌 방지
+```
+
+`~/.zshrc` 또는 `~/.bashrc`에 추가하면 영구 적용됩니다. `/status` 커맨드로 OpenRouter 연결 여부를 세션 내에서 즉시 확인할 수 있습니다. [openrouter](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
+
+## 방법 2: 역할별 모델 오버라이드 (비용 최적화 핵심)
+
+Claude Code 공식 환경변수를 통해 **작업 복잡도에 따라 다른 모델을 배치**할 수 있습니다: [ali](https://ali.ac/articles/how-to-use-claude-code-with-custom-providers/)
+
+| 환경변수 | 역할 | 비용 절감 활용 예시 |
+|---|---|---|
+| `ANTHROPIC_DEFAULT_OPUS_MODEL` | 복잡한 추론 작업 | `anthropic/claude-opus-4.7` |
+| `ANTHROPIC_DEFAULT_SONNET_MODEL` | 일반 코딩 작업 | `deepseek/deepseek-chat` (저렴) |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | 빠른 자동완성 | 무료 모델로 대체 가능 |
+| `CLAUDE_CODE_SUBAGENT_MODEL` | 서브에이전트 | 저가 모델 배치 |
+
+또한 Claude Code 공식 문서에는 `ANTHROPIC_CUSTOM_MODEL_OPTION` 환경변수가 있어, `/model` 피커에 **비표준 모델을 직접 추가**할 수 있습니다. [code.claude](https://code.claude.com/docs/en/env-vars)
+
+## 방법 3: Claude Code Router (세션 내 실시간 스위칭)
+
+더 세밀한 제어가 필요하다면 커뮤니티 도구인 **Claude Code Router(CCR)**를 활용할 수 있습니다: [lgallardo](https://lgallardo.com/2025/08/20/claude-code-router-openrouter-beyond-anthropic/)
+
+```bash
+npm install -g @musistudio/claude-code-router
+```
+
+`~/.claude-code-router/config.json`을 통해 **작업 유형별 자동 라우팅**을 설정합니다:
+
+```json
+{
+  "Providers": [
+    { "name": "openrouter", 
+      "api_base_url": "https://openrouter.ai/api/v1/chat/completions",
+      "models": ["anthropic/claude-sonnet-4", "openai/gpt-4o", "deepseek/deepseek-chat"] }
+  ],
+  "Router": {
+    "default": "openrouter,anthropic/claude-sonnet-4",
+    "background": "openrouter,deepseek/deepseek-chat"
+  }
+}
+```
+
+CCR 실행 후 세션 중 `/model openrouter,deepseek/deepseek-chat`처럼 **실시간 모델 스위칭**이 가능합니다. [youtube](https://www.youtube.com/watch?v=UGtCfECwR1k)
+
+## 주요 제약사항 (공식 문서 명시)
+
+OpenRouter 공식 문서는 **"Claude Code는 Anthropic 모델에 최적화되어 있으며, 다른 프로바이더와는 올바르게 작동하지 않을 수 있다"**고 경고합니다. 구체적으로 확인된 한계는 다음과 같습니다: [openrouter](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
+
+- **Tool Use 호환성 문제**: 비-Anthropic 모델은 Claude Code의 tool_use 형식을 완전히 지원하지 못할 수 있음 [imfing](https://imfing.com/til/use-custom-llm-providers-in-claude-code/)
+- **Thinking 블록 미지원**: OpenRouter를 통한 Fast Mode는 Anthropic 1st-party 프로바이더를 통해서만 보장됨 [openrouter](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
+- **MCP Tool Search 비활성화**: `ANTHROPIC_BASE_URL`을 비-Anthropic 호스트로 지정하면 MCP 툴 검색이 기본적으로 비활성화됨 [code.claude](https://code.claude.com/docs/en/env-vars)
+- **GPT/Gemini 등**: 일부 모델은 OpenRouter를 통해 라우팅 시 작동하지 않고 직접 API 키가 필요 [youtube](https://www.youtube.com/watch?v=UGtCfECwR1k)
+
+**실용적 권장**: 복잡한 태스크(코드 설계, 리팩토링)는 Claude Opus/Sonnet을 유지하고, 반복적인 서브에이전트 작업이나 단순 완성에만 DeepSeek 등 저렴한 OpenRouter 모델을 배치하는 하이브리드 전략이 가장 안정적입니다. [lgallardo](https://lgallardo.com/2025/08/20/claude-code-router-openrouter-beyond-anthropic/)
+
+**결론: "Opus = 어드바이저, OpenRouter 모델 = 실행자" 구조는 구현 가능하며, 방법은 크게 3가지입니다.** 각각 공식 문서 근거와 함께 설명합니다.
+
+## 핵심 전제: 모델 분리 메커니즘
+
+Claude Code 공식 문서는 **서브에이전트의 모델을 메인 세션과 독립적으로 지정**할 수 있음을 명시합니다. 서브에이전트 모델 결정 우선순위는 다음 순서입니다: [code.claude](https://code.claude.com/docs/en/sub-agents)
+
+1. `CLAUDE_CODE_SUBAGENT_MODEL` 환경변수
+2. 호출 시 전달되는 `model` 파라미터
+3. 서브에이전트 파일의 `model` 프론트매터
+4. 메인 세션 모델 (상속)
+
+ [code.claude](https://code.claude.com/docs/en/model-config)
+
+이 구조가 "Opus 어드바이저 + 저비용 실행 모델" 분리의 기술적 토대입니다.
+
+***
+
+## 방법 1: OpenRouter로 전체 라우팅 후 역할별 모델 지정 ✅
+
+**모든 요청을 OpenRouter로 보내되**, 메인(Opus)과 서브에이전트(저가 모델)를 다른 모델로 지정합니다: [aiengineerguide](https://aiengineerguide.com/til/openrouter-models-in-claude-code/)
+
+```bash
+# 모든 API 호출을 OpenRouter로 라우팅
+export ANTHROPIC_BASE_URL="https://openrouter.ai/api"
+export ANTHROPIC_AUTH_TOKEN="sk-or-..."   # OpenRouter 키
+export ANTHROPIC_API_KEY=""               # 충돌 방지
+
+# 메인 세션: Opus (어드바이저)
+export ANTHROPIC_DEFAULT_OPUS_MODEL="anthropic/claude-opus-4-7"
+
+# 서브에이전트 전체: DeepSeek (실행자)
+export CLAUDE_CODE_SUBAGENT_MODEL="deepseek/deepseek-chat"
+```
+
+서브에이전트 파일(`.claude/agents/worker.md`)에서 모델을 개별 지정하는 것도 가능합니다: [code.claude](https://code.claude.com/docs/en/sub-agents)
+
+```yaml
+---
+name: worker
+description: 코드 실행 담당 에이전트
+model: deepseek/deepseek-chat   # OpenRouter 모델 ID 직접 지정
+tools: Read, Write, Edit, Bash
+---
+실제 코드 구현을 수행하는 에이전트입니다.
+```
+
+**제약**: Anthropic API를 직접 쓸 때와 달리, **Opus도 OpenRouter를 거쳐 청구**됩니다. Tool Use 호환성은 Claude 계열 모델에서는 문제없으나, DeepSeek 등 비-Claude 모델에서는 불완전할 수 있다고 OpenRouter 공식 문서가 경고합니다. [openrouter](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)
+
+***
+
+## 방법 2: `opusplan` 내장 모드 (Anthropic 직접 연결 유지) ✅
+
+Anthropic API를 그대로 쓰면서 **플래닝 단계는 Opus, 실행 단계는 Sonnet으로 자동 전환**하는 공식 내장 기능입니다: [code.claude](https://code.claude.com/docs/en/model-config)
+
+```bash
+claude --model opusplan
+# 또는 세션 중 /model opusplan
+```
+
+공식 문서의 정확한 설명:
+> *"In plan mode - Uses opus for complex reasoning and architecture decisions. In execution mode - Automatically switches to sonnet for code generation and implementation."* [code.claude](https://code.claude.com/docs/en/model-config)
+
+**한계**: 실행 모델이 Claude Sonnet으로 고정되어 있어, OpenRouter의 DeepSeek·Gemini 등으로 대체하는 것은 불가능합니다.
+
+***
+
+## 방법 3: y-router 프록시 (Anthropic + OpenRouter 동시 사용) ⚙️
+
+메인 세션은 **Anthropic 직접 연결**로 Opus를 쓰고, 서브에이전트만 **OpenRouter**로 라우팅하는 프록시입니다. GitHub 프로젝트 `luohy15/y-router`가 이 방식을 구현합니다: [github](https://github.com/luohy15/y-router)
+
+```
+Claude Code → y-router 프록시
+     ├─ claude-opus-4-7 요청 → Anthropic API (직접)
+     └─ deepseek/... 요청 → OpenRouter API
+```
+
+**장점**: Opus 과금이 OpenRouter를 거치지 않아 구독 크레딧을 그대로 활용 가능. **단점**: 별도 프록시 서버 설치 및 유지 관리 필요.
+
+***
+
+## 방법별 특성 비교
+
+| 방법 | Opus 어드바이저 | OpenRouter 실행자 | Claude 구독 활용 | 설치 복잡도 |
+|---|---|---|---|---|
+| OpenRouter 전체 라우팅 | ✅ OpenRouter 경유 | ✅ | ❌ (API 키 과금) | 낮음 |
+| `opusplan` 내장 모드 | ✅ Anthropic 직접 | ❌ Sonnet 고정 | ✅ | 없음 |
+| y-router 프록시 | ✅ Anthropic 직접 | ✅ | ✅ | 높음 |
+
+실용적 추천은 **방법 1**이 가장 간단하며, Claude 구독을 유지하면서 구독 크레딧도 함께 활용하고 싶다면 **방법 3(y-router)**가 가장 유연합니다. 공식 기능만으로 해결하려면 **방법 2(`opusplan`)**가 가장 안정적이지만 실행 모델을 자유롭게 선택할 수 없습니다.
+
+</all_llm_responce>

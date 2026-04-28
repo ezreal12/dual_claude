@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Test dcswitch script. Sandboxes HOME so it never touches the real config.
+
+set -euo pipefail
+
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/dcswitch"
+
+PASS=0
+FAIL=0
+
+run_test() {
+  local name="$1"; shift
+  if "$@"; then
+    echo "PASS: $name"
+    PASS=$((PASS+1))
+  else
+    echo "FAIL: $name"
+    FAIL=$((FAIL+1))
+  fi
+}
+
+setup_sandbox() {
+  SANDBOX="$(mktemp -d)"
+  export HOME="$SANDBOX"
+  mkdir -p "$HOME/.claude"
+  # Simulate a pre-existing Claude Code settings + credentials
+  cat > "$HOME/.claude/settings.json" <<'EOF'
+{
+  "skipDangerousModePermissionPrompt": true,
+  "theme": "dark",
+  "effortLevel": "high",
+  "env": {
+    "MY_OWN_VAR": "preserve-me"
+  }
+}
+EOF
+  echo '{"claudeAiOauth":{"accessToken":"FAKE_TOKEN","subscriptionType":"max"}}' > "$HOME/.claude/.credentials.json"
+  chmod 600 "$HOME/.claude/.credentials.json"
+}
+
+teardown_sandbox() {
+  rm -rf "$SANDBOX"
+}
+
+# === Test cases ===
+
+test_status_initial() {
+  local out
+  out=$("$BIN" status 2>&1)
+  grep -q "mode         : claude" <<<"$out" && grep -q "key saved    : no" <<<"$out"
+}
+
+test_set_key_saves() {
+  "$BIN" set-key --key sk-or-test-1234 >/dev/null
+  [[ -f "$HOME/.config/dual-claude/openrouter.key" ]] && \
+    [[ "$(cat "$HOME/.config/dual-claude/openrouter.key")" == "sk-or-test-1234" ]] && \
+    [[ "$(stat -c %a "$HOME/.config/dual-claude/openrouter.key")" == "600" ]]
+}
+
+test_set_key_persists() {
+  local out
+  out=$("$BIN" status 2>&1)
+  grep -q "key saved    : yes" <<<"$out"
+}
+
+test_openrouter_with_alias_gpt() {
+  "$BIN" openrouter --model gpt-5.4 >/dev/null
+  jq -e '.env.ANTHROPIC_BASE_URL == "https://openrouter.ai/api"
+         and .env.ANTHROPIC_AUTH_TOKEN == "sk-or-test-1234"
+         and .env.ANTHROPIC_API_KEY == ""
+         and .env.ANTHROPIC_DEFAULT_OPUS_MODEL == "openai/gpt-5.4"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "openai/gpt-5.4"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "openai/gpt-5.4"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_existing_keys_preserved_on_switch() {
+  jq -e '.skipDangerousModePermissionPrompt == true
+         and .theme == "dark"
+         and .effortLevel == "high"
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_status_shows_openrouter() {
+  local out
+  out=$("$BIN" status 2>&1)
+  grep -q "mode         : openrouter" <<<"$out" && \
+    grep -q "model alias  : gpt-5.4" <<<"$out" && \
+    grep -q "model id     : openai/gpt-5.4" <<<"$out" && \
+    ! grep -q "sk-or-test-1234" <<<"$out"  # key should be redacted in output
+}
+
+test_switch_models_does_not_double_stash() {
+  "$BIN" openrouter --model gemini-3.1-pro >/dev/null
+  jq -e '.env.ANTHROPIC_DEFAULT_SONNET_MODEL == "google/gemini-3.1-pro-preview"' \
+    "$HOME/.claude/settings.json" >/dev/null && \
+  jq -e '.stashed_env.MY_OWN_VAR == null' "$HOME/.config/dual-claude/state.json" >/dev/null && \
+  # MY_OWN_VAR should still be in settings.json (we didn't manage that key)
+  jq -e '.env.MY_OWN_VAR == "preserve-me"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_glm_alias() {
+  "$BIN" openrouter --model glm-5.1 >/dev/null
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_full_id_passthrough() {
+  "$BIN" openrouter --model "anthropic/claude-sonnet-4-7" >/dev/null
+  jq -e '.env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4-7"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_unknown_model_errors() {
+  ! "$BIN" openrouter --model foo-bar 2>/dev/null
+}
+
+test_claude_restore() {
+  "$BIN" claude >/dev/null
+  # ANTHROPIC_* should be gone
+  jq -e '(.env.ANTHROPIC_BASE_URL // null) == null
+         and (.env.ANTHROPIC_AUTH_TOKEN // null) == null
+         and (.env.ANTHROPIC_API_KEY // null) == null
+         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null
+         and (.env.ANTHROPIC_CUSTOM_MODEL_OPTION // null) == null' \
+    "$HOME/.claude/settings.json" >/dev/null && \
+  # User's own keys preserved
+  jq -e '.skipDangerousModePermissionPrompt == true
+         and .theme == "dark"
+         and .effortLevel == "high"
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_credentials_untouched() {
+  jq -e '.claudeAiOauth.accessToken == "FAKE_TOKEN"
+         and .claudeAiOauth.subscriptionType == "max"' \
+    "$HOME/.claude/.credentials.json" >/dev/null && \
+  [[ "$(stat -c %a "$HOME/.claude/.credentials.json")" == "600" ]]
+}
+
+test_idempotent_claude() {
+  # Running claude again is no-op
+  local out
+  out=$("$BIN" claude 2>&1)
+  grep -q "Already in claude mode" <<<"$out"
+}
+
+test_non_interactive_no_model_errors() {
+  # Pipe a closed stdin to ensure non-interactive
+  ! "$BIN" openrouter < /dev/null 2>/dev/null
+}
+
+test_stash_restore_preexisting_anthropic_var() {
+  # If user already had ANTHROPIC_API_KEY in settings.json, switching to openrouter
+  # should stash it, then `claude` should restore it.
+  jq '.env.ANTHROPIC_API_KEY = "user-original-key"' "$HOME/.claude/settings.json" \
+    > "$HOME/.claude/settings.json.tmp" && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" openrouter --model gpt-5.4 >/dev/null
+  # In openrouter mode, our key wins (empty string per OpenRouter docs)
+  local during
+  during=$(jq -r '.env.ANTHROPIC_API_KEY' "$HOME/.claude/settings.json")
+  [[ "$during" == "" ]] || return 1
+
+  "$BIN" claude >/dev/null
+  # After claude, original is restored
+  jq -e '.env.ANTHROPIC_API_KEY == "user-original-key"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_settings_remains_valid_json() {
+  jq empty "$HOME/.claude/settings.json"
+}
+
+# === Run ===
+
+main() {
+  setup_sandbox
+  trap teardown_sandbox EXIT
+
+  run_test "status_initial"                    test_status_initial
+  run_test "set_key_saves"                     test_set_key_saves
+  run_test "set_key_persists"                  test_set_key_persists
+  run_test "openrouter_with_alias_gpt"         test_openrouter_with_alias_gpt
+  run_test "existing_keys_preserved_on_switch" test_existing_keys_preserved_on_switch
+  run_test "status_shows_openrouter"           test_status_shows_openrouter
+  run_test "switch_models_no_double_stash"     test_switch_models_does_not_double_stash
+  run_test "glm_alias"                         test_glm_alias
+  run_test "full_id_passthrough"               test_full_id_passthrough
+  run_test "unknown_model_errors"              test_unknown_model_errors
+  run_test "claude_restore"                    test_claude_restore
+  run_test "credentials_untouched"             test_credentials_untouched
+  run_test "idempotent_claude"                 test_idempotent_claude
+  run_test "non_interactive_no_model_errors"   test_non_interactive_no_model_errors
+  run_test "stash_restore_preexisting"         test_stash_restore_preexisting_anthropic_var
+  run_test "settings_valid_json"               test_settings_remains_valid_json
+
+  echo
+  echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"
+  [[ $FAIL -eq 0 ]]
+}
+
+main "$@"

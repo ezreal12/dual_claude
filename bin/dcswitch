@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# dcswitch — switch Claude Code between Anthropic default (subscription/API key) and OpenRouter
+#
+# State files:
+#   ~/.config/dual-claude/state.json     current mode + selected model + stashed prior env values
+#   ~/.config/dual-claude/openrouter.key OpenRouter API key (chmod 600)
+#
+# Touched file (only this one):
+#   ~/.claude/settings.json   we add/remove a small set of `env` keys and stash any prior values.
+#
+# NEVER touched:
+#   ~/.claude/.credentials.json   subscription OAuth tokens stay where they are; auth precedence
+#   means env vars override OAuth, so removing our env vars makes Claude Code fall back to the
+#   existing subscription automatically.
+
+set -euo pipefail
+
+DC_DIR="${HOME}/.config/dual-claude"
+DC_STATE="${DC_DIR}/state.json"
+DC_KEYFILE="${DC_DIR}/openrouter.key"
+CC_SETTINGS="${HOME}/.claude/settings.json"
+
+MANAGED_KEYS=(
+  ANTHROPIC_BASE_URL
+  ANTHROPIC_AUTH_TOKEN
+  ANTHROPIC_API_KEY
+  ANTHROPIC_DEFAULT_OPUS_MODEL
+  ANTHROPIC_DEFAULT_SONNET_MODEL
+  ANTHROPIC_DEFAULT_HAIKU_MODEL
+  ANTHROPIC_CUSTOM_MODEL_OPTION
+)
+
+resolve_model() {
+  case "$1" in
+    gemini-3.1-pro|gemini)         echo "google/gemini-3.1-pro-preview" ;;
+    gpt-5.4|gpt|gpt5|gpt5.4)       echo "openai/gpt-5.4" ;;
+    glm-5.1|glm|glm5|glm5.1)       echo "z-ai/glm-5.1" ;;
+    */*)                            echo "$1" ;;
+    *)                              return 1 ;;
+  esac
+}
+
+usage() {
+cat <<EOF
+dcswitch — switch Claude Code between default (Anthropic subscription/API) and OpenRouter
+
+Commands:
+  dcswitch openrouter [--model M] [--key K]   Switch to OpenRouter mode
+  dcswitch claude                              Restore default mode (subscription/API)
+  dcswitch status                              Show current mode + model
+  dcswitch set-key [--key K]                   Save/update OpenRouter API key
+  dcswitch list-models                         Show available model aliases
+
+Models (alias → OpenRouter ID):
+  gemini-3.1-pro    → google/gemini-3.1-pro-preview
+  gpt-5.4           → openai/gpt-5.4
+  glm-5.1           → z-ai/glm-5.1
+  Or any full OpenRouter ID (e.g. anthropic/claude-sonnet-4)
+
+Notes:
+  - The OpenRouter API key is asked once; subsequent runs reuse the saved key.
+  - Switching does not touch ~/.claude/.credentials.json, so your Claude subscription/API
+    login is preserved automatically (env vars override OAuth while in OpenRouter mode).
+  - Settings changes apply to NEW Claude Code sessions. Restart the CLI after switching.
+EOF
+}
+
+ensure_dirs() {
+  mkdir -p "$DC_DIR"
+  chmod 700 "$DC_DIR"
+  if [[ ! -f "$DC_STATE" ]]; then
+    echo '{"mode":"claude","model_alias":null,"model_id":null,"switched_at":null,"stashed_env":{}}' > "$DC_STATE"
+  fi
+  if [[ ! -f "$CC_SETTINGS" ]]; then
+    mkdir -p "$(dirname "$CC_SETTINGS")"
+    echo '{}' > "$CC_SETTINGS"
+  fi
+}
+
+read_key() {
+  if [[ -f "$DC_KEYFILE" ]]; then
+    cat "$DC_KEYFILE"
+  else
+    return 1
+  fi
+}
+
+save_key() {
+  local key="$1"
+  if [[ -z "$key" ]]; then
+    echo "ERROR: empty API key" >&2
+    return 1
+  fi
+  if [[ ! "$key" =~ ^sk-or- ]]; then
+    echo "WARNING: key doesn't start with 'sk-or-'; saving anyway" >&2
+  fi
+  printf '%s' "$key" > "$DC_KEYFILE"
+  chmod 600 "$DC_KEYFILE"
+}
+
+# Read current value of a settings.json env key, returning JSON-encoded value
+# (string, null if absent). Output is a valid jq value.
+get_settings_env() {
+  local k="$1"
+  jq --arg k "$k" '.env[$k] // null' "$CC_SETTINGS"
+}
+
+# Stash current env values for managed keys into state.json
+stash_managed_env() {
+  local stash_json='{}'
+  for k in "${MANAGED_KEYS[@]}"; do
+    local v
+    v=$(get_settings_env "$k")
+    stash_json=$(jq --arg k "$k" --argjson v "$v" '. + {($k): $v}' <<<"$stash_json")
+  done
+  jq --argjson s "$stash_json" '.stashed_env = $s' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
+}
+
+# Apply: write managed keys to settings.json env field
+apply_openrouter_env() {
+  local key="$1" model_id="$2"
+  jq --arg key "$key" --arg model "$model_id" '
+    .env = (.env // {}) |
+    .env.ANTHROPIC_BASE_URL = "https://openrouter.ai/api" |
+    .env.ANTHROPIC_AUTH_TOKEN = $key |
+    .env.ANTHROPIC_API_KEY = "" |
+    .env.ANTHROPIC_DEFAULT_OPUS_MODEL = $model |
+    .env.ANTHROPIC_DEFAULT_SONNET_MODEL = $model |
+    .env.ANTHROPIC_DEFAULT_HAIKU_MODEL = $model |
+    .env.ANTHROPIC_CUSTOM_MODEL_OPTION = $model
+  ' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+}
+
+# Restore: remove our keys from settings.json env, then re-apply stashed values
+restore_managed_env() {
+  local stashed
+  stashed=$(jq '.stashed_env' "$DC_STATE")
+
+  # Remove our keys
+  local filter='.env'
+  for k in "${MANAGED_KEYS[@]}"; do
+    filter+=" | del(.[\"$k\"])"
+  done
+  filter=".env = ($filter)"
+  jq "$filter" "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+
+  # Re-apply stashed (skip nulls)
+  for k in "${MANAGED_KEYS[@]}"; do
+    local v
+    v=$(jq --arg k "$k" '.[$k]' <<<"$stashed")
+    if [[ "$v" != "null" ]]; then
+      jq --arg k "$k" --argjson v "$v" '.env[$k] = $v' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+    fi
+  done
+
+  # If env is now empty object, remove it for cleanliness
+  jq 'if (.env | length) == 0 then del(.env) else . end' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+}
+
+interactive_pick_model() {
+  echo "Pick a model:" >&2
+  echo "  1) gemini-3.1-pro  (google/gemini-3.1-pro-preview)" >&2
+  echo "  2) gpt-5.4         (openai/gpt-5.4)" >&2
+  echo "  3) glm-5.1         (z-ai/glm-5.1)" >&2
+  printf "Enter 1/2/3: " >&2
+  read -r choice
+  case "$choice" in
+    1) echo "gemini-3.1-pro" ;;
+    2) echo "gpt-5.4" ;;
+    3) echo "glm-5.1" ;;
+    *) echo "ERROR: invalid choice" >&2; return 1 ;;
+  esac
+}
+
+cmd_openrouter() {
+  local model_alias="" key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --model) model_alias="$2"; shift 2 ;;
+      --key)   key="$2";         shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) echo "ERROR: unknown arg $1" >&2; return 2 ;;
+    esac
+  done
+
+  ensure_dirs
+
+  if [[ -n "$key" ]]; then
+    save_key "$key"
+    echo "Saved OpenRouter API key to $DC_KEYFILE"
+  fi
+
+  local saved_key
+  if ! saved_key=$(read_key); then
+    if [[ ! -t 0 ]]; then
+      echo "ERROR: no OpenRouter key saved. Pass --key sk-or-... once or run 'dcswitch set-key'." >&2
+      return 3
+    fi
+    printf "Enter OpenRouter API key (sk-or-...): " >&2
+    read -rs saved_key; echo >&2
+    save_key "$saved_key"
+  fi
+
+  if [[ -z "$model_alias" ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "ERROR: --model required in non-interactive mode" >&2
+      return 4
+    fi
+    model_alias=$(interactive_pick_model)
+  fi
+
+  local model_id
+  if ! model_id=$(resolve_model "$model_alias"); then
+    echo "ERROR: unknown model alias '$model_alias'. Use list-models." >&2
+    return 5
+  fi
+
+  # Only stash if we are not already in openrouter mode (preserve original stash)
+  local current_mode
+  current_mode=$(jq -r '.mode' "$DC_STATE")
+  if [[ "$current_mode" != "openrouter" ]]; then
+    stash_managed_env
+  fi
+
+  apply_openrouter_env "$saved_key" "$model_id"
+
+  jq --arg ma "$model_alias" --arg mid "$model_id" --arg ts "$(date -Iseconds)" '
+    .mode = "openrouter" | .model_alias = $ma | .model_id = $mid | .switched_at = $ts
+  ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
+
+  cat <<EOF
+Switched to: OpenRouter
+  model alias : $model_alias
+  model id    : $model_id
+  base url    : https://openrouter.ai/api
+  settings    : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+EOF
+}
+
+cmd_claude() {
+  ensure_dirs
+  local current_mode
+  current_mode=$(jq -r '.mode' "$DC_STATE")
+  if [[ "$current_mode" != "openrouter" ]]; then
+    echo "Already in claude mode (no overrides active). Nothing to do."
+    return 0
+  fi
+
+  restore_managed_env
+
+  jq --arg ts "$(date -Iseconds)" '
+    .mode = "claude" | .model_alias = null | .model_id = null | .switched_at = $ts | .stashed_env = {}
+  ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
+
+  cat <<EOF
+Switched to: Claude (default)
+  Anthropic subscription/API key login is restored automatically (credentials.json unchanged).
+  Restart Claude Code for the change to apply.
+EOF
+}
+
+cmd_status() {
+  ensure_dirs
+  local mode model_alias model_id switched_at key_present
+  mode=$(jq -r '.mode' "$DC_STATE")
+  model_alias=$(jq -r '.model_alias // "-"' "$DC_STATE")
+  model_id=$(jq -r '.model_id // "-"' "$DC_STATE")
+  switched_at=$(jq -r '.switched_at // "-"' "$DC_STATE")
+  key_present=$( [[ -f "$DC_KEYFILE" ]] && echo "yes" || echo "no" )
+
+  cat <<EOF
+mode         : $mode
+model alias  : $model_alias
+model id     : $model_id
+switched_at  : $switched_at
+key saved    : $key_present  ($DC_KEYFILE)
+settings     : $CC_SETTINGS
+EOF
+
+  if [[ "$mode" == "openrouter" ]]; then
+    echo "current env in settings.json:"
+    jq '.env | with_entries(select(.key | startswith("ANTHROPIC_")))' "$CC_SETTINGS" 2>/dev/null \
+      | sed 's/"sk-or-[^"]*"/"sk-or-***REDACTED***"/'
+  fi
+}
+
+cmd_set_key() {
+  local key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --key) key="$2"; shift 2 ;;
+      *) echo "ERROR: unknown arg $1" >&2; return 2 ;;
+    esac
+  done
+  ensure_dirs
+  if [[ -z "$key" ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "ERROR: --key required in non-interactive mode" >&2
+      return 3
+    fi
+    printf "Enter OpenRouter API key (sk-or-...): " >&2
+    read -rs key; echo >&2
+  fi
+  save_key "$key"
+  echo "Saved OpenRouter API key to $DC_KEYFILE"
+
+  # If we're currently in openrouter mode, re-apply the new key
+  local current_mode
+  current_mode=$(jq -r '.mode' "$DC_STATE")
+  if [[ "$current_mode" == "openrouter" ]]; then
+    local model_id
+    model_id=$(jq -r '.model_id' "$DC_STATE")
+    apply_openrouter_env "$key" "$model_id"
+    echo "Re-applied to settings.json (currently in openrouter mode)."
+  fi
+}
+
+cmd_list_models() {
+cat <<EOF
+gemini-3.1-pro    google/gemini-3.1-pro-preview
+gpt-5.4           openai/gpt-5.4
+glm-5.1           z-ai/glm-5.1
+EOF
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then usage; exit 1; fi
+  local cmd="$1"; shift
+  case "$cmd" in
+    openrouter)   cmd_openrouter "$@" ;;
+    claude)       cmd_claude "$@" ;;
+    status)       cmd_status "$@" ;;
+    set-key)      cmd_set_key "$@" ;;
+    list-models)  cmd_list_models ;;
+    help|-h|--help) usage ;;
+    *) echo "ERROR: unknown command '$cmd'" >&2; usage; exit 1 ;;
+  esac
+}
+
+main "$@"

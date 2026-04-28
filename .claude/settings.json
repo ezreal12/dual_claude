@@ -1,0 +1,58 @@
+{
+  "env": {
+    "ENABLE_LSP_TOOL": "1",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50"
+  },
+  "permissions": {
+    "allow": ["Read", "Glob", "Grep"],
+    "deny": ["mcp__tavily__tavily_research"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__tavily__tavily_research",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'BLOCKED: tavily_research is disabled. Use tavily_search instead.' && exit 2"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat | .claude/hooks/auto-format.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".claude/hooks/auto-test.sh"
+          },
+          {
+            "type": "command",
+            "command": "python .claude/hooks/reflection-reminder.py"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".claude/hooks/precompact.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
