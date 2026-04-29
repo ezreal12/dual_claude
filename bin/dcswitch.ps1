@@ -99,12 +99,20 @@ function Save-SettingsObject {
   $Settings | ConvertTo-Json -Depth 10 | Set-Content -Path $CC_SETTINGS -Encoding UTF8
 }
 
+function Test-HasProperty {
+  # Strict-mode-safe presence check. Avoids `.PSObject.Properties.Name -contains`,
+  # which throws under Set-StrictMode v3 on empty PSCustomObjects (Windows PS 5.1).
+  param($Object, [string] $Name)
+  if ($null -eq $Object) { return $false }
+  return ($null -ne $Object.PSObject.Properties[$Name])
+}
+
 function Set-EnvKey {
   param($Settings, [string] $Key, [string] $Value)
-  if (-not ($Settings.PSObject.Properties.Name -contains 'env') -or $null -eq $Settings.env) {
+  if (-not (Test-HasProperty $Settings 'env') -or $null -eq $Settings.env) {
     $Settings | Add-Member -NotePropertyName 'env' -NotePropertyValue ([pscustomobject]@{}) -Force
   }
-  if ($Settings.env.PSObject.Properties.Name -contains $Key) {
+  if (Test-HasProperty $Settings.env $Key) {
     $Settings.env.$Key = $Value
   } else {
     $Settings.env | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force
@@ -113,8 +121,8 @@ function Set-EnvKey {
 
 function Remove-EnvKey {
   param($Settings, [string] $Key)
-  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env -and
-      $Settings.env.PSObject.Properties.Name -contains $Key) {
+  if ((Test-HasProperty $Settings 'env') -and $null -ne $Settings.env -and
+      (Test-HasProperty $Settings.env $Key)) {
     $Settings.env.PSObject.Properties.Remove($Key)
   }
 }
@@ -122,8 +130,8 @@ function Remove-EnvKey {
 function Get-EnvKey {
   # Returns $null if absent
   param($Settings, [string] $Key)
-  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env -and
-      $Settings.env.PSObject.Properties.Name -contains $Key) {
+  if ((Test-HasProperty $Settings 'env') -and $null -ne $Settings.env -and
+      (Test-HasProperty $Settings.env $Key)) {
     return $Settings.env.$Key
   }
   return $null
@@ -131,9 +139,8 @@ function Get-EnvKey {
 
 function Cleanup-EmptyEnv {
   param($Settings)
-  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env) {
-    $names = @($Settings.env.PSObject.Properties.Name)
-    if ($names.Count -eq 0) {
+  if ((Test-HasProperty $Settings 'env') -and $null -ne $Settings.env) {
+    if (@($Settings.env.PSObject.Properties).Count -eq 0) {
       $Settings.PSObject.Properties.Remove('env')
     }
   }
@@ -156,9 +163,9 @@ function Restore-ManagedEnv {
   foreach ($k in $MANAGED_KEYS) {
     Remove-EnvKey -Settings $settings -Key $k
   }
-  if ($state.PSObject.Properties.Name -contains 'stashed_env' -and $null -ne $state.stashed_env) {
+  if ((Test-HasProperty $state 'stashed_env') -and $null -ne $state.stashed_env) {
     foreach ($k in $MANAGED_KEYS) {
-      if ($state.stashed_env.PSObject.Properties.Name -contains $k) {
+      if (Test-HasProperty $state.stashed_env $k) {
         $v = $state.stashed_env.$k
         if ($null -ne $v) { Set-EnvKey -Settings $settings -Key $k -Value $v }
       }
@@ -448,7 +455,7 @@ settings     : $CC_SETTINGS
 
   if ($state.mode -eq 'openrouter' -or $state.mode -eq 'zai') {
     $settings = Get-SettingsObject
-    if ($settings.PSObject.Properties.Name -contains 'env' -and $null -ne $settings.env) {
+    if ((Test-HasProperty $settings 'env') -and $null -ne $settings.env) {
       $shown = [ordered] @{}
       foreach ($p in $settings.env.PSObject.Properties) {
         if ($p.Name -like 'ANTHROPIC_*' -or $p.Name -eq 'API_TIMEOUT_MS' -or $p.Name -eq 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC') {
