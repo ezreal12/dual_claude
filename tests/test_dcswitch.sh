@@ -175,6 +175,86 @@ test_settings_remains_valid_json() {
   jq empty "$HOME/.claude/settings.json"
 }
 
+# === New tests: z.ai mode + per-slot mapping + new defaults ===
+
+test_zai_set_key_saves() {
+  "$BIN" set-key zai --key zai-test-abc123 >/dev/null
+  [[ -f "$HOME/.config/dual-claude/zai.key" ]] && \
+    [[ "$(cat "$HOME/.config/dual-claude/zai.key")" == "zai-test-abc123" ]] && \
+    [[ "$(stat -c %a "$HOME/.config/dual-claude/zai.key")" == "600" ]]
+}
+
+test_zai_default_server_side() {
+  # First go back to claude to clear any prior overrides, then enter zai non-interactively
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --key zai-test-abc123 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_BASE_URL == "https://api.z.ai/api/anthropic"
+         and .env.ANTHROPIC_AUTH_TOKEN == "zai-test-abc123"
+         and .env.API_TIMEOUT_MS == "3000000"
+         and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == "1"
+         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_zai_explicit_opus_only() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "GLM-5.1"
+         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_zai_status() {
+  local out
+  out=$("$BIN" status 2>&1)
+  grep -q "mode         : zai" <<<"$out" && \
+    grep -q "opus model   : GLM-5.1" <<<"$out" && \
+    grep -q "sonnet model : (server-side routing)" <<<"$out"
+}
+
+test_openrouter_slot_split() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --opus-model glm-5.1 --sonnet-model "anthropic/claude-sonnet-4.6" --haiku-model glm-4.5-air \
+    < /dev/null >/dev/null
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_openrouter_defaults_when_no_flags() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_legacy_model_flag_still_works() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --model gpt-5.4 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "openai/gpt-5.4"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "openai/gpt-5.4"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "openai/gpt-5.4"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_claude_restores_zai() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  "$BIN" claude >/dev/null
+  jq -e '(.env.ANTHROPIC_BASE_URL // null) == null
+         and (.env.API_TIMEOUT_MS // null) == null
+         and (.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC // null) == null
+         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
 # === Run ===
 
 main() {
@@ -197,6 +277,16 @@ main() {
   run_test "non_interactive_no_model_errors"   test_non_interactive_no_model_errors
   run_test "stash_restore_preexisting"         test_stash_restore_preexisting_anthropic_var
   run_test "settings_valid_json"               test_settings_remains_valid_json
+
+  # New: z.ai mode + per-slot mapping + new defaults
+  run_test "zai_set_key_saves"                 test_zai_set_key_saves
+  run_test "zai_default_server_side"           test_zai_default_server_side
+  run_test "zai_explicit_opus_only"            test_zai_explicit_opus_only
+  run_test "zai_status"                        test_zai_status
+  run_test "openrouter_slot_split"             test_openrouter_slot_split
+  run_test "openrouter_defaults_when_no_flags" test_openrouter_defaults_when_no_flags
+  run_test "legacy_model_flag_still_works"     test_legacy_model_flag_still_works
+  run_test "claude_restores_zai"               test_claude_restores_zai
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"
