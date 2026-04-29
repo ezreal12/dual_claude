@@ -322,8 +322,13 @@ cmd_openrouter() {
 
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
-  if [[ "$current_mode" != "openrouter" ]]; then
+  if [[ "$current_mode" == "claude" ]]; then
+    # First entry from claude: capture user's pre-existing values
     stash_managed_env
+  elif [[ "$current_mode" != "openrouter" ]]; then
+    # Switch between external modes (e.g. zai -> openrouter): scrub the
+    # previous mode's residue but keep the original (claude-era) stash intact.
+    for k in "${MANAGED_KEYS[@]}"; do del_env_key "$k"; done
   fi
 
   apply_openrouter_env "$saved_key" "$opus" "$sonnet" "$haiku"
@@ -387,8 +392,10 @@ cmd_zai() {
 
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
-  if [[ "$current_mode" != "zai" ]]; then
+  if [[ "$current_mode" == "claude" ]]; then
     stash_managed_env
+  elif [[ "$current_mode" != "zai" ]]; then
+    for k in "${MANAGED_KEYS[@]}"; do del_env_key "$k"; done
   fi
 
   apply_zai_env "$saved_key" "$opus" "$sonnet" "$haiku"

@@ -267,6 +267,31 @@ test_claude_restores_zai() {
     "$HOME/.claude/settings.json" >/dev/null
 }
 
+test_external_mode_chain_no_leak() {
+  # Bug regression (2026-04-29): switching zai -> openrouter must scrub the
+  # zai-mode env keys (API_TIMEOUT_MS, CLAUDE_CODE_DISABLE_...) without
+  # re-stashing them, so they don't get "restored" on subsequent claude.
+  # Reset to a clean baseline (no preexisting managed keys in settings).
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  jq 'if .env then .env |= (with_entries(select(.key == "MY_OWN_VAR"))) else . end' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" zai --key zai-test-abc123 < /dev/null >/dev/null 2>&1
+  "$BIN" openrouter --opus-model glm-5.1 < /dev/null >/dev/null 2>&1
+  "$BIN" claude >/dev/null
+  jq -e '(.env.ANTHROPIC_BASE_URL // null) == null
+         and (.env.ANTHROPIC_AUTH_TOKEN // null) == null
+         and (.env.ANTHROPIC_API_KEY // null) == null
+         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
+         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null
+         and (.env.API_TIMEOUT_MS // null) == null
+         and (.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC // null) == null
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
 # === Run ===
 
 main() {
@@ -299,6 +324,7 @@ main() {
   run_test "openrouter_defaults_when_no_flags" test_openrouter_defaults_when_no_flags
   run_test "legacy_model_flag_still_works"     test_legacy_model_flag_still_works
   run_test "claude_restores_zai"               test_claude_restores_zai
+  run_test "external_mode_chain_no_leak"       test_external_mode_chain_no_leak
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"

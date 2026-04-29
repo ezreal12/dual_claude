@@ -314,7 +314,14 @@ function Invoke-OpenRouter {
   $a.Haiku  = Resolve-Model -Alias $a.Haiku
 
   $state = Get-StateObject
-  if ($state.mode -ne 'openrouter') { Stash-ManagedEnv }
+  if ($state.mode -eq 'claude') {
+    Stash-ManagedEnv
+  } elseif ($state.mode -ne 'openrouter') {
+    # Switch between external modes: scrub residue, keep original stash
+    $settings = Get-SettingsObject
+    foreach ($k in $MANAGED_KEYS) { Remove-EnvKey -Settings $settings -Key $k }
+    Save-SettingsObject -Settings $settings
+  }
   Apply-OpenRouterEnv -Key $savedKey -Opus $a.Opus -Sonnet $a.Sonnet -Haiku $a.Haiku
 
   $state = Get-StateObject
@@ -365,7 +372,13 @@ function Invoke-Zai {
   }
 
   $state = Get-StateObject
-  if ($state.mode -ne 'zai') { Stash-ManagedEnv }
+  if ($state.mode -eq 'claude') {
+    Stash-ManagedEnv
+  } elseif ($state.mode -ne 'zai') {
+    $settings = Get-SettingsObject
+    foreach ($k in $MANAGED_KEYS) { Remove-EnvKey -Settings $settings -Key $k }
+    Save-SettingsObject -Settings $settings
+  }
   Apply-ZaiEnv -Key $savedKey -Opus $a.Opus -Sonnet $a.Sonnet -Haiku $a.Haiku
 
   $state = Get-StateObject
