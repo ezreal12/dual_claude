@@ -1,0 +1,15 @@
+# 작업 이력
+
+## 2026-04-29
+- **dcswitch에 z.ai 모드 추가 + 슬롯별 매핑 + Windows 포팅** (commits `016ac68`, `7612684`, `3c31071`, `baaa6fe`)
+  - `dcswitch zai` 신규: z.ai 공식 `claude_code_zai_env.sh`와 동등한 4개 env(`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `API_TIMEOUT_MS`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) 설정 + 빈 슬롯 시 `ANTHROPIC_DEFAULT_*_MODEL` **부재**(서버 사이드 라우팅)
+  - 슬롯별 매핑: `--opus-model` / `--sonnet-model` / `--haiku-model` (openrouter/zai 공통)
+  - OpenRouter 기본값: Opus `z-ai/glm-5.1`, Sonnet `anthropic/claude-sonnet-4.6`, Haiku `z-ai/glm-4.5-air`
+  - 레거시 `--model`은 호환 유지 + deprecation warning
+  - Windows: `bin/dcswitch.ps1` (PowerShell 5+) + `bin/dcswitch.cmd` 래퍼. 환경에 PS 없어 정적 검토만; Windows 자체 검증 필요
+  - 테스트 24/24 PASS (RED 8개 추가 → GREEN으로 전환 + 기존 status 출력 형식 변경 반영)
+  - 디자인 문서: `docs/plans/2026-04-29-zai-and-windows-port.md`
+
+## 비직관적 발견
+- z.ai의 권장 매핑을 동적으로 받아오는 공개 API는 **존재하지 않음**. `/api/anthropic/...` 게이트웨이가 미정의 경로에도 HTTP 200 + JSON `{"code":500,"msg":"404 NOT_FOUND"}`를 반환하므로 endpoint 존재 검증 시 본문까지 확인해야 함.
+- z.ai 공식 install 스크립트는 의도적으로 모델 매핑을 설정하지 않음 — 매핑은 z.ai 서버 사이드 라우팅에 위임. 클라이언트가 명시 매핑하면 새 모델 출시 시 자동 반영이 끊김.
