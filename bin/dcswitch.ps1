@@ -1,0 +1,587 @@
+# dcswitch — Windows port of bin/dcswitch (bash). Manages env keys in
+# %USERPROFILE%\.claude\settings.json with stash/restore. .credentials.json
+# is NEVER touched. Storage: %USERPROFILE%\.config\dual-claude\.
+
+[CmdletBinding()]
+param(
+  [Parameter(Position = 0)] [string] $Command,
+  [Parameter(ValueFromRemainingArguments = $true)] [string[]] $Rest
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$DC_DIR         = Join-Path $env:USERPROFILE '.config\dual-claude'
+$DC_STATE       = Join-Path $DC_DIR 'state.json'
+$DC_OR_KEYFILE  = Join-Path $DC_DIR 'openrouter.key'
+$DC_ZAI_KEYFILE = Join-Path $DC_DIR 'zai.key'
+$CC_SETTINGS    = Join-Path $env:USERPROFILE '.claude\settings.json'
+
+$OR_BASE_URL          = 'https://openrouter.ai/api'
+$ZAI_BASE_URL         = 'https://api.z.ai/api/anthropic'
+$ZAI_API_TIMEOUT_MS   = '3000000'
+
+$OR_DEFAULT_OPUS   = 'z-ai/glm-5.1'
+$OR_DEFAULT_SONNET = 'anthropic/claude-sonnet-4.6'
+$OR_DEFAULT_HAIKU  = 'z-ai/glm-4.5-air'
+
+$MANAGED_KEYS = @(
+  'ANTHROPIC_BASE_URL'
+  'ANTHROPIC_AUTH_TOKEN'
+  'ANTHROPIC_API_KEY'
+  'ANTHROPIC_DEFAULT_OPUS_MODEL'
+  'ANTHROPIC_DEFAULT_SONNET_MODEL'
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL'
+  'ANTHROPIC_CUSTOM_MODEL_OPTION'
+  'API_TIMEOUT_MS'
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
+)
+
+function Test-Interactive {
+  -not [System.Console]::IsInputRedirected
+}
+
+function Resolve-Model {
+  param([string] $Alias)
+  switch -Regex ($Alias) {
+    '^(gemini-3\.1-pro|gemini)$'      { 'google/gemini-3.1-pro-preview'; return }
+    '^(gpt-5\.4|gpt|gpt5|gpt5\.4)$'   { 'openai/gpt-5.4'; return }
+    '^(glm-5\.1|glm|glm5|glm5\.1)$'   { 'z-ai/glm-5.1'; return }
+    '^(glm-4\.5-air|glm-air)$'        { 'z-ai/glm-4.5-air'; return }
+    '^glm-4\.6$'                      { 'z-ai/glm-4.6'; return }
+    '^(sonnet|sonnet-4\.6)$'          { 'anthropic/claude-sonnet-4.6'; return }
+    '^(opus|opus-4\.7)$'              { 'anthropic/claude-opus-4.7'; return }
+    '^(haiku|haiku-4\.5)$'            { 'anthropic/claude-haiku-4.5'; return }
+    '/'                               { $Alias; return }
+    default                           { throw "unknown model alias '$Alias'" }
+  }
+}
+
+function Initialize-Dirs {
+  if (-not (Test-Path $DC_DIR)) {
+    New-Item -ItemType Directory -Force -Path $DC_DIR | Out-Null
+  }
+  if (-not (Test-Path $DC_STATE)) {
+    $initial = [ordered] @{
+      mode         = 'claude'
+      opus_model   = $null
+      sonnet_model = $null
+      haiku_model  = $null
+      switched_at  = $null
+      stashed_env  = [ordered] @{}
+    }
+    $initial | ConvertTo-Json -Depth 10 | Set-Content -Path $DC_STATE -Encoding UTF8
+  }
+  $settingsDir = Split-Path -Parent $CC_SETTINGS
+  if (-not (Test-Path $settingsDir)) {
+    New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+  }
+  if (-not (Test-Path $CC_SETTINGS)) {
+    '{}' | Set-Content -Path $CC_SETTINGS -Encoding UTF8
+  }
+}
+
+function Get-StateObject {
+  Get-Content -Raw -Path $DC_STATE | ConvertFrom-Json
+}
+
+function Save-StateObject {
+  param($State)
+  $State | ConvertTo-Json -Depth 10 | Set-Content -Path $DC_STATE -Encoding UTF8
+}
+
+function Get-SettingsObject {
+  Get-Content -Raw -Path $CC_SETTINGS | ConvertFrom-Json
+}
+
+function Save-SettingsObject {
+  param($Settings)
+  $Settings | ConvertTo-Json -Depth 10 | Set-Content -Path $CC_SETTINGS -Encoding UTF8
+}
+
+function Set-EnvKey {
+  param($Settings, [string] $Key, [string] $Value)
+  if (-not ($Settings.PSObject.Properties.Name -contains 'env') -or $null -eq $Settings.env) {
+    $Settings | Add-Member -NotePropertyName 'env' -NotePropertyValue ([pscustomobject]@{}) -Force
+  }
+  if ($Settings.env.PSObject.Properties.Name -contains $Key) {
+    $Settings.env.$Key = $Value
+  } else {
+    $Settings.env | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force
+  }
+}
+
+function Remove-EnvKey {
+  param($Settings, [string] $Key)
+  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env -and
+      $Settings.env.PSObject.Properties.Name -contains $Key) {
+    $Settings.env.PSObject.Properties.Remove($Key)
+  }
+}
+
+function Get-EnvKey {
+  # Returns $null if absent
+  param($Settings, [string] $Key)
+  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env -and
+      $Settings.env.PSObject.Properties.Name -contains $Key) {
+    return $Settings.env.$Key
+  }
+  return $null
+}
+
+function Cleanup-EmptyEnv {
+  param($Settings)
+  if ($Settings.PSObject.Properties.Name -contains 'env' -and $null -ne $Settings.env) {
+    $names = @($Settings.env.PSObject.Properties.Name)
+    if ($names.Count -eq 0) {
+      $Settings.PSObject.Properties.Remove('env')
+    }
+  }
+}
+
+function Stash-ManagedEnv {
+  $settings = Get-SettingsObject
+  $state    = Get-StateObject
+  $stash = [ordered] @{}
+  foreach ($k in $MANAGED_KEYS) {
+    $stash[$k] = Get-EnvKey -Settings $settings -Key $k  # may be $null
+  }
+  $state.stashed_env = [pscustomobject] $stash
+  Save-StateObject -State $state
+}
+
+function Restore-ManagedEnv {
+  $settings = Get-SettingsObject
+  $state    = Get-StateObject
+  foreach ($k in $MANAGED_KEYS) {
+    Remove-EnvKey -Settings $settings -Key $k
+  }
+  if ($state.PSObject.Properties.Name -contains 'stashed_env' -and $null -ne $state.stashed_env) {
+    foreach ($k in $MANAGED_KEYS) {
+      if ($state.stashed_env.PSObject.Properties.Name -contains $k) {
+        $v = $state.stashed_env.$k
+        if ($null -ne $v) { Set-EnvKey -Settings $settings -Key $k -Value $v }
+      }
+    }
+  }
+  Cleanup-EmptyEnv -Settings $settings
+  Save-SettingsObject -Settings $settings
+}
+
+function Apply-OpenRouterEnv {
+  param([string] $Key, [string] $Opus, [string] $Sonnet, [string] $Haiku)
+  $settings = Get-SettingsObject
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_BASE_URL'             -Value $OR_BASE_URL
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_AUTH_TOKEN'           -Value $Key
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_API_KEY'              -Value ''
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_OPUS_MODEL'   -Value $Opus
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_SONNET_MODEL' -Value $Sonnet
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_HAIKU_MODEL'  -Value $Haiku
+  Save-SettingsObject -Settings $settings
+}
+
+function Apply-ZaiEnv {
+  param([string] $Key, [string] $Opus, [string] $Sonnet, [string] $Haiku)
+  $settings = Get-SettingsObject
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_BASE_URL'                       -Value $ZAI_BASE_URL
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_AUTH_TOKEN'                     -Value $Key
+  Set-EnvKey -Settings $settings -Key 'API_TIMEOUT_MS'                           -Value $ZAI_API_TIMEOUT_MS
+  Set-EnvKey -Settings $settings -Key 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' -Value '1'
+  Remove-EnvKey -Settings $settings -Key 'ANTHROPIC_API_KEY'
+
+  $pairs = @(
+    @{ Key = 'ANTHROPIC_DEFAULT_OPUS_MODEL';   Value = $Opus   }
+    @{ Key = 'ANTHROPIC_DEFAULT_SONNET_MODEL'; Value = $Sonnet }
+    @{ Key = 'ANTHROPIC_DEFAULT_HAIKU_MODEL';  Value = $Haiku  }
+  )
+  foreach ($p in $pairs) {
+    if ([string]::IsNullOrEmpty($p.Value)) {
+      Remove-EnvKey -Settings $settings -Key $p.Key
+    } else {
+      Set-EnvKey -Settings $settings -Key $p.Key -Value $p.Value
+    }
+  }
+  Save-SettingsObject -Settings $settings
+}
+
+function Save-OrKey {
+  param([string] $Key)
+  if ([string]::IsNullOrEmpty($Key)) { throw 'empty API key' }
+  if (-not $Key.StartsWith('sk-or-')) {
+    Write-Warning "key doesn't start with 'sk-or-'; saving anyway"
+  }
+  Set-Content -Path $DC_OR_KEYFILE -Value $Key -NoNewline -Encoding UTF8
+  Lock-FilePermissions -Path $DC_OR_KEYFILE
+}
+
+function Save-ZaiKey {
+  param([string] $Key)
+  if ([string]::IsNullOrEmpty($Key)) { throw 'empty API key' }
+  Set-Content -Path $DC_ZAI_KEYFILE -Value $Key -NoNewline -Encoding UTF8
+  Lock-FilePermissions -Path $DC_ZAI_KEYFILE
+}
+
+function Lock-FilePermissions {
+  # Best-effort: restrict to current user only. icacls failures are non-fatal
+  # since on misconfigured systems the user may already have appropriate ACLs.
+  param([string] $Path)
+  try {
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    if (-not $env:USERDOMAIN) { $user = $env:USERNAME }
+    & icacls $Path /inheritance:r /grant:r "$($user):F" 2>$null | Out-Null
+  } catch { }
+}
+
+function Read-OrKey  { if (Test-Path $DC_OR_KEYFILE)  { Get-Content -Raw -Path $DC_OR_KEYFILE  } else { $null } }
+function Read-ZaiKey { if (Test-Path $DC_ZAI_KEYFILE) { Get-Content -Raw -Path $DC_ZAI_KEYFILE } else { $null } }
+
+function Read-SecretInput {
+  param([string] $Prompt)
+  $secure = Read-Host -Prompt $Prompt -AsSecureString
+  $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+  try   { [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+  finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+# Read-SlotModel LABEL DEFAULT_DISPLAY DEFAULT_VALUE
+function Read-SlotModel {
+  param([string] $Label, [string] $DefaultDisplay, [string] $DefaultValue)
+  $prompt = ('{0,-6} model [{1}]' -f $Label, $DefaultDisplay)
+  $val = Read-Host $prompt
+  if ([string]::IsNullOrEmpty($val)) { return $DefaultValue }
+  return $val
+}
+
+function Format-Slot { param([string] $V) if ([string]::IsNullOrEmpty($V)) { '(server-side routing)' } else { $V } }
+
+function Parse-ModeArgs {
+  # Returns hashtable: Opus, Sonnet, Haiku, Key, LegacyModel
+  param([string[]] $Args)
+  $h = @{ Opus = ''; Sonnet = ''; Haiku = ''; Key = ''; LegacyModel = '' }
+  $i = 0
+  while ($i -lt $Args.Count) {
+    switch ($Args[$i]) {
+      '--opus-model'   { $h.Opus       = $Args[$i + 1]; $i += 2; break }
+      '--sonnet-model' { $h.Sonnet     = $Args[$i + 1]; $i += 2; break }
+      '--haiku-model'  { $h.Haiku      = $Args[$i + 1]; $i += 2; break }
+      '--model'        { $h.LegacyModel = $Args[$i + 1]; $i += 2; break }
+      '--key'          { $h.Key        = $Args[$i + 1]; $i += 2; break }
+      '-h'             { Show-Usage; exit 0 }
+      '--help'         { Show-Usage; exit 0 }
+      default          { throw "unknown arg $($Args[$i])" }
+    }
+  }
+  return $h
+}
+
+function Invoke-OpenRouter {
+  param([string[]] $Args)
+  Initialize-Dirs
+  $a = Parse-ModeArgs -Args $Args
+
+  if ($a.Key) {
+    Save-OrKey -Key $a.Key
+    Write-Output "Saved OpenRouter API key to $DC_OR_KEYFILE"
+  }
+
+  $savedKey = Read-OrKey
+  if (-not $savedKey) {
+    if (-not (Test-Interactive)) {
+      throw "no OpenRouter key saved. Pass --key sk-or-... or run 'dcswitch set-key openrouter'."
+    }
+    $savedKey = Read-SecretInput -Prompt 'Enter OpenRouter API key (sk-or-...)'
+    Save-OrKey -Key $savedKey
+  }
+
+  if ($a.LegacyModel) {
+    Write-Warning '--model is deprecated; use --opus-model/--sonnet-model/--haiku-model'
+    $resolved = Resolve-Model -Alias $a.LegacyModel
+    $a.Opus = $resolved; $a.Sonnet = $resolved; $a.Haiku = $resolved
+  }
+
+  if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   $OR_DEFAULT_OPUS   $OR_DEFAULT_OPUS }
+    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' $OR_DEFAULT_SONNET $OR_DEFAULT_SONNET }
+    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  $OR_DEFAULT_HAIKU  $OR_DEFAULT_HAIKU }
+  }
+
+  if (-not $a.Opus)   { $a.Opus   = $OR_DEFAULT_OPUS }
+  if (-not $a.Sonnet) { $a.Sonnet = $OR_DEFAULT_SONNET }
+  if (-not $a.Haiku)  { $a.Haiku  = $OR_DEFAULT_HAIKU }
+
+  $a.Opus   = Resolve-Model -Alias $a.Opus
+  $a.Sonnet = Resolve-Model -Alias $a.Sonnet
+  $a.Haiku  = Resolve-Model -Alias $a.Haiku
+
+  $state = Get-StateObject
+  if ($state.mode -ne 'openrouter') { Stash-ManagedEnv }
+  Apply-OpenRouterEnv -Key $savedKey -Opus $a.Opus -Sonnet $a.Sonnet -Haiku $a.Haiku
+
+  $state = Get-StateObject
+  $state.mode         = 'openrouter'
+  $state.opus_model   = $a.Opus
+  $state.sonnet_model = $a.Sonnet
+  $state.haiku_model  = $a.Haiku
+  $state.switched_at  = (Get-Date).ToString('o')
+  Save-StateObject -State $state
+
+  @"
+Switched to: OpenRouter
+  Opus   = $($a.Opus)
+  Sonnet = $($a.Sonnet)
+  Haiku  = $($a.Haiku)
+  base url    : $OR_BASE_URL
+  settings    : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+"@
+}
+
+function Invoke-Zai {
+  param([string[]] $Args)
+  Initialize-Dirs
+  $a = Parse-ModeArgs -Args $Args
+  if ($a.LegacyModel) { throw "--model is not supported in 'zai' mode; use per-slot flags." }
+
+  if ($a.Key) {
+    Save-ZaiKey -Key $a.Key
+    Write-Output "Saved Z.AI API key to $DC_ZAI_KEYFILE"
+  }
+
+  $savedKey = Read-ZaiKey
+  if (-not $savedKey) {
+    if (-not (Test-Interactive)) {
+      throw "no Z.AI key saved. Pass --key or run 'dcswitch set-key zai'."
+    }
+    $savedKey = Read-SecretInput -Prompt 'Enter Z.AI API key'
+    Save-ZaiKey -Key $savedKey
+  }
+
+  # Empty stays empty (server-side routing) for non-interactive; interactive prompt fills if all empty.
+  if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   'server-side routing' '' }
+    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' 'server-side routing' '' }
+    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  'server-side routing' '' }
+  }
+
+  $state = Get-StateObject
+  if ($state.mode -ne 'zai') { Stash-ManagedEnv }
+  Apply-ZaiEnv -Key $savedKey -Opus $a.Opus -Sonnet $a.Sonnet -Haiku $a.Haiku
+
+  $state = Get-StateObject
+  $state.mode         = 'zai'
+  $state.opus_model   = if ($a.Opus)   { $a.Opus }   else { $null }
+  $state.sonnet_model = if ($a.Sonnet) { $a.Sonnet } else { $null }
+  $state.haiku_model  = if ($a.Haiku)  { $a.Haiku }  else { $null }
+  $state.switched_at  = (Get-Date).ToString('o')
+  Save-StateObject -State $state
+
+  @"
+Switched to: z.ai
+  Opus   = $(Format-Slot $a.Opus)
+  Sonnet = $(Format-Slot $a.Sonnet)
+  Haiku  = $(Format-Slot $a.Haiku)
+  base url    : $ZAI_BASE_URL
+  settings    : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+"@
+}
+
+function Invoke-Claude {
+  Initialize-Dirs
+  $state = Get-StateObject
+  if ($state.mode -eq 'claude') {
+    Write-Output 'Already in claude mode (no overrides active). Nothing to do.'
+    return
+  }
+  Restore-ManagedEnv
+  $state = Get-StateObject
+  $state.mode         = 'claude'
+  $state.opus_model   = $null
+  $state.sonnet_model = $null
+  $state.haiku_model  = $null
+  $state.switched_at  = (Get-Date).ToString('o')
+  $state.stashed_env  = [pscustomobject]@{}
+  Save-StateObject -State $state
+
+  @"
+Switched to: Claude (default)
+  Anthropic subscription / API key login is restored automatically (credentials.json unchanged).
+  Restart Claude Code for the change to apply.
+"@
+}
+
+function Show-Status {
+  Initialize-Dirs
+  $state = Get-StateObject
+  $opus   = if ($state.opus_model)   { [string] $state.opus_model }   else { '' }
+  $sonnet = if ($state.sonnet_model) { [string] $state.sonnet_model } else { '' }
+  $haiku  = if ($state.haiku_model)  { [string] $state.haiku_model }  else { '' }
+  $switched = if ($state.switched_at) { [string] $state.switched_at } else { '-' }
+  $orKey  = if (Test-Path $DC_OR_KEYFILE)  { 'yes' } else { 'no' }
+  $zaiKey = if (Test-Path $DC_ZAI_KEYFILE) { 'yes' } else { 'no' }
+
+  @"
+mode         : $($state.mode)
+opus model   : $(Format-Slot $opus)
+sonnet model : $(Format-Slot $sonnet)
+haiku model  : $(Format-Slot $haiku)
+switched_at  : $switched
+or  key      : $orKey  ($DC_OR_KEYFILE)
+zai key      : $zaiKey  ($DC_ZAI_KEYFILE)
+settings     : $CC_SETTINGS
+"@
+
+  if ($state.mode -eq 'openrouter' -or $state.mode -eq 'zai') {
+    $settings = Get-SettingsObject
+    if ($settings.PSObject.Properties.Name -contains 'env' -and $null -ne $settings.env) {
+      $shown = [ordered] @{}
+      foreach ($p in $settings.env.PSObject.Properties) {
+        if ($p.Name -like 'ANTHROPIC_*' -or $p.Name -eq 'API_TIMEOUT_MS' -or $p.Name -eq 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC') {
+          $val = $p.Value
+          if ($p.Name -eq 'ANTHROPIC_AUTH_TOKEN') { $val = '***REDACTED***' }
+          $shown[$p.Name] = $val
+        }
+      }
+      Write-Output 'current env in settings.json:'
+      ($shown | ConvertTo-Json -Depth 5)
+    }
+  }
+}
+
+function Set-ApiKey {
+  param([string[]] $Args)
+  Initialize-Dirs
+  $target = 'openrouter'
+  $key = ''
+  $i = 0
+  if ($Args.Count -gt 0 -and -not $Args[0].StartsWith('--')) {
+    $target = $Args[0]; $i = 1
+  }
+  while ($i -lt $Args.Count) {
+    switch ($Args[$i]) {
+      '--key'  { $key = $Args[$i + 1]; $i += 2; break }
+      default  { throw "unknown arg $($Args[$i])" }
+    }
+  }
+
+  switch ($target) {
+    'openrouter' {
+      if (-not $key) {
+        if (-not (Test-Interactive)) { throw '--key required in non-interactive mode' }
+        $key = Read-SecretInput -Prompt 'Enter OpenRouter API key (sk-or-...)'
+      }
+      Save-OrKey -Key $key
+      Write-Output "Saved OpenRouter API key to $DC_OR_KEYFILE"
+    }
+    'zai' {
+      if (-not $key) {
+        if (-not (Test-Interactive)) { throw '--key required in non-interactive mode' }
+        $key = Read-SecretInput -Prompt 'Enter Z.AI API key'
+      }
+      Save-ZaiKey -Key $key
+      Write-Output "Saved Z.AI API key to $DC_ZAI_KEYFILE"
+    }
+    default { throw "unknown target '$target' (use openrouter|zai)" }
+  }
+
+  # Re-apply if currently active in that mode
+  $state = Get-StateObject
+  if ($target -eq 'openrouter' -and $state.mode -eq 'openrouter') {
+    Apply-OpenRouterEnv -Key $key -Opus $state.opus_model -Sonnet $state.sonnet_model -Haiku $state.haiku_model
+    Write-Output 'Re-applied to settings.json (currently in openrouter mode).'
+  }
+  elseif ($target -eq 'zai' -and $state.mode -eq 'zai') {
+    $o = if ($state.opus_model)   { [string] $state.opus_model }   else { '' }
+    $s = if ($state.sonnet_model) { [string] $state.sonnet_model } else { '' }
+    $h = if ($state.haiku_model)  { [string] $state.haiku_model }  else { '' }
+    Apply-ZaiEnv -Key $key -Opus $o -Sonnet $s -Haiku $h
+    Write-Output 'Re-applied to settings.json (currently in zai mode).'
+  }
+}
+
+function List-Models {
+  param([string[]] $Args)
+  $target = if ($Args.Count -gt 0) { $Args[0] } else { 'openrouter' }
+  switch ($target) {
+    'openrouter' {
+      @"
+OpenRouter aliases (use --opus-model/--sonnet-model/--haiku-model):
+  gemini-3.1-pro    google/gemini-3.1-pro-preview
+  gpt-5.4           openai/gpt-5.4
+  glm-5.1           z-ai/glm-5.1
+  glm-4.5-air       z-ai/glm-4.5-air
+  glm-4.6           z-ai/glm-4.6
+  sonnet-4.6        anthropic/claude-sonnet-4.6
+  opus-4.7          anthropic/claude-opus-4.7
+  haiku-4.5         anthropic/claude-haiku-4.5
+
+Or pass any full OpenRouter ID (vendor/model).
+
+Defaults (when no --*-model given):
+  Opus   = $OR_DEFAULT_OPUS
+  Sonnet = $OR_DEFAULT_SONNET
+  Haiku  = $OR_DEFAULT_HAIKU
+"@
+    }
+    'zai' {
+      @"
+Z.AI models (pass the ID directly; no aliases):
+  GLM-5.1           latest flagship (recommended for Opus/Sonnet)
+  GLM-5-Turbo       fast & cheap (recommended for Haiku)
+  GLM-4.7           previous flagship
+  GLM-4.5-Air       lightweight
+  GLM-4.6           mid-tier
+
+Default behavior: leave the slot empty -> server-side routing
+(z.ai picks a GLM model server-side, auto-tracking new releases).
+This matches the behavior of z.ai's official install script.
+"@
+    }
+    default { throw "unknown target '$target' (use openrouter|zai)" }
+  }
+}
+
+function Show-Usage {
+  @"
+dcswitch — switch Claude Code between default (Anthropic), OpenRouter, and z.ai
+
+Commands:
+  dcswitch claude
+  dcswitch openrouter [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+                      [--model M  (legacy: applies to all 3 slots)]
+  dcswitch zai        [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+  dcswitch status
+  dcswitch set-key [openrouter|zai] [--key K]
+  dcswitch list-models [openrouter|zai]
+
+OpenRouter defaults: Opus=$OR_DEFAULT_OPUS, Sonnet=$OR_DEFAULT_SONNET, Haiku=$OR_DEFAULT_HAIKU
+Z.AI defaults: empty per-slot (= server-side routing).
+
+Storage:
+  $DC_DIR
+  $CC_SETTINGS  (touched, partial keys)
+  ~/.claude/.credentials.json  NEVER touched.
+"@
+}
+
+if (-not $Command) { Show-Usage; exit 1 }
+
+try {
+  switch ($Command) {
+    'openrouter'   { Invoke-OpenRouter -Args $Rest }
+    'zai'          { Invoke-Zai        -Args $Rest }
+    'claude'       { Invoke-Claude }
+    'status'       { Show-Status }
+    'set-key'      { Set-ApiKey  -Args $Rest }
+    'list-models'  { List-Models -Args $Rest }
+    'help'         { Show-Usage }
+    '-h'           { Show-Usage }
+    '--help'       { Show-Usage }
+    default        { Write-Error "unknown command '$Command'"; Show-Usage; exit 1 }
+  }
+} catch {
+  Write-Error $_.Exception.Message
+  exit 2
+}
