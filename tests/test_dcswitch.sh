@@ -267,6 +267,121 @@ test_claude_restores_zai() {
     "$HOME/.claude/settings.json" >/dev/null
 }
 
+test_credentials_untouched_zai() {
+  # credentials.json must not be touched during a zai cycle
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  local before_content before_perms
+  before_content=$(cat "$HOME/.claude/.credentials.json")
+  before_perms=$(stat -c %a "$HOME/.claude/.credentials.json")
+
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  "$BIN" claude >/dev/null
+
+  local after_content after_perms
+  after_content=$(cat "$HOME/.claude/.credentials.json")
+  after_perms=$(stat -c %a "$HOME/.claude/.credentials.json")
+
+  [[ "$before_content" == "$after_content" ]] && [[ "$before_perms" == "$after_perms" ]] && \
+    [[ "$after_perms" == "600" ]]
+}
+
+test_zai_stash_restore_preexisting_api_key() {
+  # User had ANTHROPIC_API_KEY="user-anthropic-key" in settings.json (regular API key user).
+  # Switching to zai must NOT lose it; switching back to claude must restore it.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  jq '.env = (.env // {}) | .env.ANTHROPIC_API_KEY = "user-anthropic-key"' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  # During zai mode: ANTHROPIC_API_KEY should be absent (zai mode actively removes it)
+  jq -e '(.env.ANTHROPIC_API_KEY // null) == null' "$HOME/.claude/settings.json" >/dev/null || return 1
+
+  "$BIN" claude >/dev/null
+  # After claude: original key restored
+  jq -e '.env.ANTHROPIC_API_KEY == "user-anthropic-key"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_preexisting_auth_token_restored_or() {
+  # User had ANTHROPIC_AUTH_TOKEN="user-3rdparty-token" in settings.json.
+  # OR path must stash and restore it on claude.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  # Reset to a clean baseline
+  jq 'if .env then .env |= (with_entries(select(.key == "MY_OWN_VAR"))) else . end' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+  jq '.env = (.env // {}) | .env.ANTHROPIC_AUTH_TOKEN = "user-3rdparty-token"' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" openrouter --opus-model glm-5.1 < /dev/null >/dev/null 2>&1
+  # During: AUTH_TOKEN is overwritten with our OR key
+  jq -e '.env.ANTHROPIC_AUTH_TOKEN == "sk-or-test-1234"' "$HOME/.claude/settings.json" >/dev/null || return 1
+
+  "$BIN" claude >/dev/null
+  jq -e '.env.ANTHROPIC_AUTH_TOKEN == "user-3rdparty-token"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_preexisting_auth_token_restored_zai() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  jq 'if .env then .env |= (with_entries(select(.key == "MY_OWN_VAR" or .key == "ANTHROPIC_AUTH_TOKEN"))) else . end' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+  jq '.env = (.env // {}) | .env.ANTHROPIC_AUTH_TOKEN = "user-3rdparty-token"' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" zai --key zai-test-abc123 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_AUTH_TOKEN == "zai-test-abc123"' "$HOME/.claude/settings.json" >/dev/null || return 1
+
+  "$BIN" claude >/dev/null
+  jq -e '.env.ANTHROPIC_AUTH_TOKEN == "user-3rdparty-token"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_zai_model_change_no_double_stash() {
+  # zai -> zai with different models must not re-stash (preserve original claude-era stash).
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  jq 'if .env then .env |= (with_entries(select(.key == "MY_OWN_VAR"))) else . end' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+  # Inject a preexisting user value
+  jq '.env = (.env // {}) | .env.ANTHROPIC_API_KEY = "user-anthropic-key"' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  # Now change models inside zai mode — must not re-stash
+  "$BIN" zai --opus-model GLM-4.7 --sonnet-model GLM-5-Turbo < /dev/null >/dev/null 2>&1
+
+  # stashed_env.ANTHROPIC_API_KEY must still hold the original user value
+  jq -e '.stashed_env.ANTHROPIC_API_KEY == "user-anthropic-key"' \
+    "$HOME/.config/dual-claude/state.json" >/dev/null || return 1
+
+  # And claude restore should give it back
+  "$BIN" claude >/dev/null
+  jq -e '.env.ANTHROPIC_API_KEY == "user-anthropic-key"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_full_cycle_credentials_invariant() {
+  # 6-step cycle: credentials.json must remain bit-identical and chmod 600 throughout.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  local sha_before perms_before
+  sha_before=$(sha256sum "$HOME/.claude/.credentials.json" | awk '{print $1}')
+  perms_before=$(stat -c %a "$HOME/.claude/.credentials.json")
+
+  "$BIN" zai --key zai-test-abc123 < /dev/null >/dev/null 2>&1
+  "$BIN" openrouter --opus-model glm-5.1 < /dev/null >/dev/null 2>&1
+  "$BIN" zai --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  "$BIN" openrouter --sonnet-model gpt-5.4 < /dev/null >/dev/null 2>&1
+  "$BIN" claude >/dev/null
+
+  local sha_after perms_after
+  sha_after=$(sha256sum "$HOME/.claude/.credentials.json" | awk '{print $1}')
+  perms_after=$(stat -c %a "$HOME/.claude/.credentials.json")
+
+  [[ "$sha_before" == "$sha_after" ]] && [[ "$perms_before" == "$perms_after" ]] && [[ "$perms_after" == "600" ]]
+}
+
 test_external_mode_chain_no_leak() {
   # Bug regression (2026-04-29): switching zai -> openrouter must scrub the
   # zai-mode env keys (API_TIMEOUT_MS, CLAUDE_CODE_DISABLE_...) without
@@ -325,6 +440,14 @@ main() {
   run_test "legacy_model_flag_still_works"     test_legacy_model_flag_still_works
   run_test "claude_restores_zai"               test_claude_restores_zai
   run_test "external_mode_chain_no_leak"       test_external_mode_chain_no_leak
+
+  # Critical-review additions: login info preservation across modes
+  run_test "credentials_untouched_zai"            test_credentials_untouched_zai
+  run_test "zai_stash_restore_preexisting_key"    test_zai_stash_restore_preexisting_api_key
+  run_test "preexisting_auth_token_restored_or"   test_preexisting_auth_token_restored_or
+  run_test "preexisting_auth_token_restored_zai"  test_preexisting_auth_token_restored_zai
+  run_test "zai_model_change_no_double_stash"     test_zai_model_change_no_double_stash
+  run_test "full_cycle_credentials_invariant"     test_full_cycle_credentials_invariant
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"
