@@ -9,6 +9,10 @@
   - Windows: `bin/dcswitch.ps1` (PowerShell 5+) + `bin/dcswitch.cmd` 래퍼. 환경에 PS 없어 정적 검토만; Windows 자체 검증 필요
   - 테스트 24/24 PASS (RED 8개 추가 → GREEN으로 전환 + 기존 status 출력 형식 변경 반영)
   - 디자인 문서: `docs/plans/2026-04-29-zai-and-windows-port.md`
+- **dcswitch.ps1 strict-mode 빈 객체 버그 핫픽스** (이 세션)
+  - Windows 첫 실행 시 빈 `settings.json`(`{}`)에서 `.PSObject.Properties.Name -contains` 패턴이 strict-mode v3 + 0속성 PSCustomObject 조합으로 throw → `Test-HasProperty` 헬퍼 도입 + 8개 호출지점 일괄 치환
+  - 정적 트레이싱으로 원래 실패 경로 통과 확인. Pester/Windows 러너 부재 → 사용자 환경 재실행 검증 필요
+  - 상세: `.learnings/LEARNINGS.md` LRN-20260429-001
 
 ## 비직관적 발견
 - z.ai의 권장 매핑을 동적으로 받아오는 공개 API는 **존재하지 않음**. `/api/anthropic/...` 게이트웨이가 미정의 경로에도 HTTP 200 + JSON `{"code":500,"msg":"404 NOT_FOUND"}`를 반환하므로 endpoint 존재 검증 시 본문까지 확인해야 함.
