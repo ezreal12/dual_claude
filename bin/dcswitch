@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# dcswitch — switch Claude Code between Anthropic default (subscription/API key) and OpenRouter
+# dcswitch — switch Claude Code between Anthropic default (subscription/API key),
+# OpenRouter, and z.ai (GLM models).
 #
 # State files:
-#   ~/.config/dual-claude/state.json     current mode + selected model + stashed prior env values
+#   ~/.config/dual-claude/state.json     current mode + per-slot models + stashed prior env values
 #   ~/.config/dual-claude/openrouter.key OpenRouter API key (chmod 600)
+#   ~/.config/dual-claude/zai.key        Z.AI API key (chmod 600)
 #
 # Touched file (only this one):
 #   ~/.claude/settings.json   we add/remove a small set of `env` keys and stash any prior values.
@@ -17,9 +19,21 @@ set -euo pipefail
 
 DC_DIR="${HOME}/.config/dual-claude"
 DC_STATE="${DC_DIR}/state.json"
-DC_KEYFILE="${DC_DIR}/openrouter.key"
+DC_OR_KEYFILE="${DC_DIR}/openrouter.key"
+DC_ZAI_KEYFILE="${DC_DIR}/zai.key"
 CC_SETTINGS="${HOME}/.claude/settings.json"
 
+OR_BASE_URL="https://openrouter.ai/api"
+ZAI_BASE_URL="https://api.z.ai/api/anthropic"
+ZAI_API_TIMEOUT_MS="3000000"
+
+# Per-slot defaults for OpenRouter (used when user passes no --*-model and is non-interactive,
+# or hits Enter on the interactive prompt).
+OR_DEFAULT_OPUS="z-ai/glm-5.1"
+OR_DEFAULT_SONNET="anthropic/claude-sonnet-4.6"
+OR_DEFAULT_HAIKU="z-ai/glm-4.5-air"
+
+# Keys we manage in settings.json. Stashed on switch-in, restored on switch-out.
 MANAGED_KEYS=(
   ANTHROPIC_BASE_URL
   ANTHROPIC_AUTH_TOKEN
@@ -28,6 +42,8 @@ MANAGED_KEYS=(
   ANTHROPIC_DEFAULT_SONNET_MODEL
   ANTHROPIC_DEFAULT_HAIKU_MODEL
   ANTHROPIC_CUSTOM_MODEL_OPTION
+  API_TIMEOUT_MS
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
 )
 
 resolve_model() {
@@ -35,33 +51,51 @@ resolve_model() {
     gemini-3.1-pro|gemini)         echo "google/gemini-3.1-pro-preview" ;;
     gpt-5.4|gpt|gpt5|gpt5.4)       echo "openai/gpt-5.4" ;;
     glm-5.1|glm|glm5|glm5.1)       echo "z-ai/glm-5.1" ;;
-    */*)                            echo "$1" ;;
-    *)                              return 1 ;;
+    glm-4.5-air|glm-air)           echo "z-ai/glm-4.5-air" ;;
+    glm-4.6)                       echo "z-ai/glm-4.6" ;;
+    sonnet|sonnet-4.6)             echo "anthropic/claude-sonnet-4.6" ;;
+    opus|opus-4.7)                 echo "anthropic/claude-opus-4.7" ;;
+    haiku|haiku-4.5)               echo "anthropic/claude-haiku-4.5" ;;
+    */*)                           echo "$1" ;;
+    *)                             return 1 ;;
   esac
 }
 
 usage() {
 cat <<EOF
-dcswitch — switch Claude Code between default (Anthropic subscription/API) and OpenRouter
+dcswitch — switch Claude Code between default (Anthropic), OpenRouter, and z.ai
 
 Commands:
-  dcswitch openrouter [--model M] [--key K]   Switch to OpenRouter mode
-  dcswitch claude                              Restore default mode (subscription/API)
-  dcswitch status                              Show current mode + model
-  dcswitch set-key [--key K]                   Save/update OpenRouter API key
-  dcswitch list-models                         Show available model aliases
+  dcswitch claude
+      Restore default mode (subscription / Anthropic API key).
 
-Models (alias → OpenRouter ID):
-  gemini-3.1-pro    → google/gemini-3.1-pro-preview
-  gpt-5.4           → openai/gpt-5.4
-  glm-5.1           → z-ai/glm-5.1
-  Or any full OpenRouter ID (e.g. anthropic/claude-sonnet-4)
+  dcswitch openrouter [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+                      [--model M  (legacy: applies to all 3 slots)]
+      Switch to OpenRouter. Empty/omitted slots use defaults:
+        Opus   = $OR_DEFAULT_OPUS
+        Sonnet = $OR_DEFAULT_SONNET
+        Haiku  = $OR_DEFAULT_HAIKU
+
+  dcswitch zai        [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+      Switch to z.ai. Empty/omitted slots = server-side routing
+      (z.ai picks a GLM model; ANTHROPIC_DEFAULT_*_MODEL is unset).
+      This matches the behavior of z.ai's official install script.
+
+  dcswitch status
+      Show current mode + per-slot models + key presence.
+
+  dcswitch set-key [openrouter|zai] [--key K]
+      Save/update an API key. Default target: openrouter.
+
+  dcswitch list-models [openrouter|zai]
+      Show model aliases (openrouter) or recommended IDs (zai).
 
 Notes:
-  - The OpenRouter API key is asked once; subsequent runs reuse the saved key.
-  - Switching does not touch ~/.claude/.credentials.json, so your Claude subscription/API
-    login is preserved automatically (env vars override OAuth while in OpenRouter mode).
-  - Settings changes apply to NEW Claude Code sessions. Restart the CLI after switching.
+  - Switching does not touch ~/.claude/.credentials.json. Subscription/API login
+    is automatically restored after 'dcswitch claude'.
+  - Settings changes apply to NEW Claude Code sessions. Restart the CLI.
+  - z.ai's official guidance: prefer server-side routing (leave slots empty)
+    so newly released GLM models apply automatically.
 EOF
 }
 
@@ -69,7 +103,9 @@ ensure_dirs() {
   mkdir -p "$DC_DIR"
   chmod 700 "$DC_DIR"
   if [[ ! -f "$DC_STATE" ]]; then
-    echo '{"mode":"claude","model_alias":null,"model_id":null,"switched_at":null,"stashed_env":{}}' > "$DC_STATE"
+    cat > "$DC_STATE" <<'EOF'
+{"mode":"claude","opus_model":null,"sonnet_model":null,"haiku_model":null,"switched_at":null,"stashed_env":{}}
+EOF
   fi
   if [[ ! -f "$CC_SETTINGS" ]]; then
     mkdir -p "$(dirname "$CC_SETTINGS")"
@@ -77,35 +113,35 @@ ensure_dirs() {
   fi
 }
 
-read_key() {
-  if [[ -f "$DC_KEYFILE" ]]; then
-    cat "$DC_KEYFILE"
-  else
-    return 1
-  fi
-}
+# --- Key file helpers ---
 
-save_key() {
+read_or_key()  { [[ -f "$DC_OR_KEYFILE"  ]] && cat "$DC_OR_KEYFILE"  || return 1; }
+read_zai_key() { [[ -f "$DC_ZAI_KEYFILE" ]] && cat "$DC_ZAI_KEYFILE" || return 1; }
+
+save_or_key() {
   local key="$1"
-  if [[ -z "$key" ]]; then
-    echo "ERROR: empty API key" >&2
-    return 1
-  fi
+  [[ -z "$key" ]] && { echo "ERROR: empty API key" >&2; return 1; }
   if [[ ! "$key" =~ ^sk-or- ]]; then
     echo "WARNING: key doesn't start with 'sk-or-'; saving anyway" >&2
   fi
-  printf '%s' "$key" > "$DC_KEYFILE"
-  chmod 600 "$DC_KEYFILE"
+  printf '%s' "$key" > "$DC_OR_KEYFILE"
+  chmod 600 "$DC_OR_KEYFILE"
 }
 
-# Read current value of a settings.json env key, returning JSON-encoded value
-# (string, null if absent). Output is a valid jq value.
+save_zai_key() {
+  local key="$1"
+  [[ -z "$key" ]] && { echo "ERROR: empty API key" >&2; return 1; }
+  printf '%s' "$key" > "$DC_ZAI_KEYFILE"
+  chmod 600 "$DC_ZAI_KEYFILE"
+}
+
+# --- settings.json manipulation ---
+
 get_settings_env() {
   local k="$1"
   jq --arg k "$k" '.env[$k] // null' "$CC_SETTINGS"
 }
 
-# Stash current env values for managed keys into state.json
 stash_managed_env() {
   local stash_json='{}'
   for k in "${MANAGED_KEYS[@]}"; do
@@ -116,27 +152,11 @@ stash_managed_env() {
   jq --argjson s "$stash_json" '.stashed_env = $s' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
 }
 
-# Apply: write managed keys to settings.json env field
-apply_openrouter_env() {
-  local key="$1" model_id="$2"
-  jq --arg key "$key" --arg model "$model_id" '
-    .env = (.env // {}) |
-    .env.ANTHROPIC_BASE_URL = "https://openrouter.ai/api" |
-    .env.ANTHROPIC_AUTH_TOKEN = $key |
-    .env.ANTHROPIC_API_KEY = "" |
-    .env.ANTHROPIC_DEFAULT_OPUS_MODEL = $model |
-    .env.ANTHROPIC_DEFAULT_SONNET_MODEL = $model |
-    .env.ANTHROPIC_DEFAULT_HAIKU_MODEL = $model |
-    .env.ANTHROPIC_CUSTOM_MODEL_OPTION = $model
-  ' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
-}
-
-# Restore: remove our keys from settings.json env, then re-apply stashed values
 restore_managed_env() {
   local stashed
   stashed=$(jq '.stashed_env' "$DC_STATE")
 
-  # Remove our keys
+  # Remove our managed keys
   local filter='.env'
   for k in "${MANAGED_KEYS[@]}"; do
     filter+=" | del(.[\"$k\"])"
@@ -144,7 +164,7 @@ restore_managed_env() {
   filter=".env = ($filter)"
   jq "$filter" "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
 
-  # Re-apply stashed (skip nulls)
+  # Re-apply stashed values (skip nulls)
   for k in "${MANAGED_KEYS[@]}"; do
     local v
     v=$(jq --arg k "$k" '.[$k]' <<<"$stashed")
@@ -153,32 +173,97 @@ restore_managed_env() {
     fi
   done
 
-  # If env is now empty object, remove it for cleanliness
+  # Drop empty .env object for cleanliness
   jq 'if (.env | length) == 0 then del(.env) else . end' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
 }
 
-interactive_pick_model() {
-  echo "Pick a model:" >&2
-  echo "  1) gemini-3.1-pro  (google/gemini-3.1-pro-preview)" >&2
-  echo "  2) gpt-5.4         (openai/gpt-5.4)" >&2
-  echo "  3) glm-5.1         (z-ai/glm-5.1)" >&2
-  printf "Enter 1/2/3: " >&2
-  read -r choice
-  case "$choice" in
-    1) echo "gemini-3.1-pro" ;;
-    2) echo "gpt-5.4" ;;
-    3) echo "glm-5.1" ;;
-    *) echo "ERROR: invalid choice" >&2; return 1 ;;
-  esac
+set_env_key() {
+  local k="$1" v="$2"
+  jq --arg k "$k" --arg v "$v" '.env = (.env // {}) | .env[$k] = $v' \
+    "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
 }
 
+del_env_key() {
+  local k="$1"
+  jq --arg k "$k" 'if .env then .env |= del(.[$k]) else . end' \
+    "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+}
+
+apply_openrouter_env() {
+  local key="$1" opus="$2" sonnet="$3" haiku="$4"
+  jq --arg key "$key" --arg opus "$opus" --arg sonnet "$sonnet" --arg haiku "$haiku" '
+    .env = (.env // {}) |
+    .env.ANTHROPIC_BASE_URL = "https://openrouter.ai/api" |
+    .env.ANTHROPIC_AUTH_TOKEN = $key |
+    .env.ANTHROPIC_API_KEY = "" |
+    .env.ANTHROPIC_DEFAULT_OPUS_MODEL = $opus |
+    .env.ANTHROPIC_DEFAULT_SONNET_MODEL = $sonnet |
+    .env.ANTHROPIC_DEFAULT_HAIKU_MODEL = $haiku
+  ' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+}
+
+# z.ai: always set base url + auth + timeout + traffic flag.
+# Per-slot model: only set if non-empty (empty = server-side routing, key absent).
+apply_zai_env() {
+  local key="$1" opus="$2" sonnet="$3" haiku="$4"
+  jq --arg key "$key" --arg url "$ZAI_BASE_URL" --arg timeout "$ZAI_API_TIMEOUT_MS" '
+    .env = (.env // {}) |
+    .env.ANTHROPIC_BASE_URL = $url |
+    .env.ANTHROPIC_AUTH_TOKEN = $key |
+    .env.API_TIMEOUT_MS = $timeout |
+    .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+  ' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+
+  # ANTHROPIC_API_KEY would otherwise leak from a previous mode; clear it explicitly.
+  del_env_key "ANTHROPIC_API_KEY"
+
+  for pair in "ANTHROPIC_DEFAULT_OPUS_MODEL:$opus" \
+              "ANTHROPIC_DEFAULT_SONNET_MODEL:$sonnet" \
+              "ANTHROPIC_DEFAULT_HAIKU_MODEL:$haiku"; do
+    local k="${pair%%:*}"
+    local v="${pair#*:}"
+    if [[ -n "$v" ]]; then
+      set_env_key "$k" "$v"
+    else
+      del_env_key "$k"
+    fi
+  done
+}
+
+# --- Interactive prompt helper ---
+
+# prompt_slot LABEL DEFAULT_DISPLAY DEFAULT_VALUE
+# Print prompt to stderr, read from stdin, echo selected value (default if empty).
+prompt_slot() {
+  local label="$1" default_display="$2" default_value="$3"
+  printf "%-6s model [%s]: " "$label" "$default_display" >&2
+  local val
+  read -r val
+  if [[ -z "$val" ]]; then
+    printf '%s' "$default_value"
+  else
+    printf '%s' "$val"
+  fi
+}
+
+fmt_slot() {
+  if [[ -z "$1" ]]; then printf "(server-side routing)"
+  else printf '%s' "$1"
+  fi
+}
+
+# --- Commands ---
+
 cmd_openrouter() {
-  local model_alias="" key=""
+  local opus="" sonnet="" haiku="" key="" legacy_model=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --model) model_alias="$2"; shift 2 ;;
-      --key)   key="$2";         shift 2 ;;
-      -h|--help) usage; return 0 ;;
+      --opus-model)   opus="$2";         shift 2 ;;
+      --sonnet-model) sonnet="$2";       shift 2 ;;
+      --haiku-model)  haiku="$2";        shift 2 ;;
+      --model)        legacy_model="$2"; shift 2 ;;
+      --key)          key="$2";          shift 2 ;;
+      -h|--help)      usage; return 0 ;;
       *) echo "ERROR: unknown arg $1" >&2; return 2 ;;
     esac
   done
@@ -186,53 +271,142 @@ cmd_openrouter() {
   ensure_dirs
 
   if [[ -n "$key" ]]; then
-    save_key "$key"
-    echo "Saved OpenRouter API key to $DC_KEYFILE"
+    save_or_key "$key"
+    echo "Saved OpenRouter API key to $DC_OR_KEYFILE"
   fi
 
   local saved_key
-  if ! saved_key=$(read_key); then
+  if ! saved_key=$(read_or_key); then
     if [[ ! -t 0 ]]; then
-      echo "ERROR: no OpenRouter key saved. Pass --key sk-or-... once or run 'dcswitch set-key'." >&2
+      echo "ERROR: no OpenRouter key saved. Pass --key sk-or-... or run 'dcswitch set-key openrouter'." >&2
       return 3
     fi
     printf "Enter OpenRouter API key (sk-or-...): " >&2
     read -rs saved_key; echo >&2
-    save_key "$saved_key"
+    save_or_key "$saved_key"
   fi
 
-  if [[ -z "$model_alias" ]]; then
-    if [[ ! -t 0 ]]; then
-      echo "ERROR: --model required in non-interactive mode" >&2
-      return 4
+  # Legacy --model: apply to all 3 slots
+  if [[ -n "$legacy_model" ]]; then
+    echo "WARNING: --model is deprecated; use --opus-model/--sonnet-model/--haiku-model" >&2
+    local resolved
+    if ! resolved=$(resolve_model "$legacy_model"); then
+      echo "ERROR: unknown alias '$legacy_model'. Try 'dcswitch list-models openrouter'." >&2
+      return 5
     fi
-    model_alias=$(interactive_pick_model)
+    opus="$resolved"; sonnet="$resolved"; haiku="$resolved"
   fi
 
-  local model_id
-  if ! model_id=$(resolve_model "$model_alias"); then
-    echo "ERROR: unknown model alias '$model_alias'. Use list-models." >&2
-    return 5
+  # Interactive: prompt only for slots not given on the CLI
+  if [[ -t 0 ]] && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
+    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "$OR_DEFAULT_OPUS"   "$OR_DEFAULT_OPUS")
+    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "$OR_DEFAULT_SONNET" "$OR_DEFAULT_SONNET")
+    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "$OR_DEFAULT_HAIKU"  "$OR_DEFAULT_HAIKU")
   fi
 
-  # Only stash if we are not already in openrouter mode (preserve original stash)
+  # Non-interactive fallback: use defaults
+  : "${opus:=$OR_DEFAULT_OPUS}"
+  : "${sonnet:=$OR_DEFAULT_SONNET}"
+  : "${haiku:=$OR_DEFAULT_HAIKU}"
+
+  # Resolve aliases for each slot
+  local resolved
+  for var in opus sonnet haiku; do
+    if resolved=$(resolve_model "${!var}"); then
+      printf -v "$var" '%s' "$resolved"
+    else
+      echo "ERROR: unknown alias '${!var}' in $var slot. Use full ID (vendor/model) or see 'list-models openrouter'." >&2
+      return 5
+    fi
+  done
+
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
   if [[ "$current_mode" != "openrouter" ]]; then
     stash_managed_env
   fi
 
-  apply_openrouter_env "$saved_key" "$model_id"
+  apply_openrouter_env "$saved_key" "$opus" "$sonnet" "$haiku"
 
-  jq --arg ma "$model_alias" --arg mid "$model_id" --arg ts "$(date -Iseconds)" '
-    .mode = "openrouter" | .model_alias = $ma | .model_id = $mid | .switched_at = $ts
+  jq --arg o "$opus" --arg s "$sonnet" --arg h "$haiku" --arg ts "$(date -Iseconds)" '
+    .mode = "openrouter" |
+    .opus_model = $o | .sonnet_model = $s | .haiku_model = $h |
+    .switched_at = $ts
   ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
 
   cat <<EOF
 Switched to: OpenRouter
-  model alias : $model_alias
-  model id    : $model_id
-  base url    : https://openrouter.ai/api
+  Opus   = $opus
+  Sonnet = $sonnet
+  Haiku  = $haiku
+  base url    : $OR_BASE_URL
+  settings    : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+EOF
+}
+
+cmd_zai() {
+  local opus="" sonnet="" haiku="" key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --opus-model)   opus="$2";   shift 2 ;;
+      --sonnet-model) sonnet="$2"; shift 2 ;;
+      --haiku-model)  haiku="$2";  shift 2 ;;
+      --key)          key="$2";    shift 2 ;;
+      -h|--help)      usage; return 0 ;;
+      *) echo "ERROR: unknown arg $1" >&2; return 2 ;;
+    esac
+  done
+
+  ensure_dirs
+
+  if [[ -n "$key" ]]; then
+    save_zai_key "$key"
+    echo "Saved Z.AI API key to $DC_ZAI_KEYFILE"
+  fi
+
+  local saved_key
+  if ! saved_key=$(read_zai_key); then
+    if [[ ! -t 0 ]]; then
+      echo "ERROR: no Z.AI key saved. Pass --key or run 'dcswitch set-key zai'." >&2
+      return 3
+    fi
+    printf "Enter Z.AI API key: " >&2
+    read -rs saved_key; echo >&2
+    save_zai_key "$saved_key"
+  fi
+
+  # Interactive: prompt for any slot not given on the CLI; empty input = server-side routing
+  if [[ -t 0 ]] && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
+    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "server-side routing" "")
+    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "server-side routing" "")
+    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "server-side routing" "")
+  fi
+  # Non-interactive fallback: empty stays empty (= server-side routing)
+
+  local current_mode
+  current_mode=$(jq -r '.mode' "$DC_STATE")
+  if [[ "$current_mode" != "zai" ]]; then
+    stash_managed_env
+  fi
+
+  apply_zai_env "$saved_key" "$opus" "$sonnet" "$haiku"
+
+  jq --arg o "$opus" --arg s "$sonnet" --arg h "$haiku" --arg ts "$(date -Iseconds)" '
+    .mode = "zai" |
+    .opus_model   = (if $o == "" then null else $o end) |
+    .sonnet_model = (if $s == "" then null else $s end) |
+    .haiku_model  = (if $h == "" then null else $h end) |
+    .switched_at = $ts
+  ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
+
+  cat <<EOF
+Switched to: z.ai
+  Opus   = $(fmt_slot "$opus")
+  Sonnet = $(fmt_slot "$sonnet")
+  Haiku  = $(fmt_slot "$haiku")
+  base url    : $ZAI_BASE_URL
   settings    : $CC_SETTINGS
 
 Restart Claude Code (start a new session) for env vars to apply.
@@ -243,7 +417,7 @@ cmd_claude() {
   ensure_dirs
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
-  if [[ "$current_mode" != "openrouter" ]]; then
+  if [[ "$current_mode" == "claude" ]]; then
     echo "Already in claude mode (no overrides active). Nothing to do."
     return 0
   fi
@@ -251,43 +425,53 @@ cmd_claude() {
   restore_managed_env
 
   jq --arg ts "$(date -Iseconds)" '
-    .mode = "claude" | .model_alias = null | .model_id = null | .switched_at = $ts | .stashed_env = {}
+    .mode = "claude" |
+    .opus_model = null | .sonnet_model = null | .haiku_model = null |
+    .switched_at = $ts | .stashed_env = {}
   ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
 
   cat <<EOF
 Switched to: Claude (default)
-  Anthropic subscription/API key login is restored automatically (credentials.json unchanged).
+  Anthropic subscription / API key login is restored automatically (credentials.json unchanged).
   Restart Claude Code for the change to apply.
 EOF
 }
 
 cmd_status() {
   ensure_dirs
-  local mode model_alias model_id switched_at key_present
+  local mode opus sonnet haiku switched_at or_key zai_key
   mode=$(jq -r '.mode' "$DC_STATE")
-  model_alias=$(jq -r '.model_alias // "-"' "$DC_STATE")
-  model_id=$(jq -r '.model_id // "-"' "$DC_STATE")
+  opus=$(jq -r '.opus_model // ""' "$DC_STATE")
+  sonnet=$(jq -r '.sonnet_model // ""' "$DC_STATE")
+  haiku=$(jq -r '.haiku_model // ""' "$DC_STATE")
   switched_at=$(jq -r '.switched_at // "-"' "$DC_STATE")
-  key_present=$( [[ -f "$DC_KEYFILE" ]] && echo "yes" || echo "no" )
+  or_key=$( [[ -f "$DC_OR_KEYFILE" ]] && echo "yes" || echo "no" )
+  zai_key=$( [[ -f "$DC_ZAI_KEYFILE" ]] && echo "yes" || echo "no" )
 
   cat <<EOF
 mode         : $mode
-model alias  : $model_alias
-model id     : $model_id
+opus model   : $(fmt_slot "$opus")
+sonnet model : $(fmt_slot "$sonnet")
+haiku model  : $(fmt_slot "$haiku")
 switched_at  : $switched_at
-key saved    : $key_present  ($DC_KEYFILE)
+or  key      : $or_key  ($DC_OR_KEYFILE)
+zai key      : $zai_key  ($DC_ZAI_KEYFILE)
 settings     : $CC_SETTINGS
 EOF
 
-  if [[ "$mode" == "openrouter" ]]; then
+  if [[ "$mode" == "openrouter" || "$mode" == "zai" ]]; then
     echo "current env in settings.json:"
-    jq '.env | with_entries(select(.key | startswith("ANTHROPIC_")))' "$CC_SETTINGS" 2>/dev/null \
-      | sed 's/"sk-or-[^"]*"/"sk-or-***REDACTED***"/'
+    jq '.env | with_entries(select(.key | startswith("ANTHROPIC_") or .key == "API_TIMEOUT_MS" or .key == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))' "$CC_SETTINGS" 2>/dev/null \
+      | sed -e 's/"sk-or-[^"]*"/"sk-or-***REDACTED***"/' \
+            -e 's/"\(ANTHROPIC_AUTH_TOKEN\)": "[^"]*"/"\1": "***REDACTED***"/'
   fi
 }
 
 cmd_set_key() {
-  local key=""
+  local target="openrouter" key=""
+  if [[ $# -gt 0 && "$1" != --* ]]; then
+    target="$1"; shift
+  fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --key) key="$2"; shift 2 ;;
@@ -295,34 +479,93 @@ cmd_set_key() {
     esac
   done
   ensure_dirs
-  if [[ -z "$key" ]]; then
-    if [[ ! -t 0 ]]; then
-      echo "ERROR: --key required in non-interactive mode" >&2
-      return 3
-    fi
-    printf "Enter OpenRouter API key (sk-or-...): " >&2
-    read -rs key; echo >&2
-  fi
-  save_key "$key"
-  echo "Saved OpenRouter API key to $DC_KEYFILE"
 
-  # If we're currently in openrouter mode, re-apply the new key
+  case "$target" in
+    openrouter)
+      if [[ -z "$key" ]]; then
+        if [[ ! -t 0 ]]; then
+          echo "ERROR: --key required in non-interactive mode" >&2; return 3
+        fi
+        printf "Enter OpenRouter API key (sk-or-...): " >&2
+        read -rs key; echo >&2
+      fi
+      save_or_key "$key"
+      echo "Saved OpenRouter API key to $DC_OR_KEYFILE"
+      ;;
+    zai)
+      if [[ -z "$key" ]]; then
+        if [[ ! -t 0 ]]; then
+          echo "ERROR: --key required in non-interactive mode" >&2; return 3
+        fi
+        printf "Enter Z.AI API key: " >&2
+        read -rs key; echo >&2
+      fi
+      save_zai_key "$key"
+      echo "Saved Z.AI API key to $DC_ZAI_KEYFILE"
+      ;;
+    *)
+      echo "ERROR: unknown target '$target' (use openrouter|zai)" >&2; return 2 ;;
+  esac
+
+  # If currently in the corresponding mode, re-apply with new key
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
-  if [[ "$current_mode" == "openrouter" ]]; then
-    local model_id
-    model_id=$(jq -r '.model_id' "$DC_STATE")
-    apply_openrouter_env "$key" "$model_id"
+  if [[ "$current_mode" == "openrouter" && "$target" == "openrouter" ]]; then
+    local o s h
+    o=$(jq -r '.opus_model // ""'   "$DC_STATE")
+    s=$(jq -r '.sonnet_model // ""' "$DC_STATE")
+    h=$(jq -r '.haiku_model // ""'  "$DC_STATE")
+    apply_openrouter_env "$key" "$o" "$s" "$h"
     echo "Re-applied to settings.json (currently in openrouter mode)."
+  elif [[ "$current_mode" == "zai" && "$target" == "zai" ]]; then
+    local o s h
+    o=$(jq -r '.opus_model // ""'   "$DC_STATE")
+    s=$(jq -r '.sonnet_model // ""' "$DC_STATE")
+    h=$(jq -r '.haiku_model // ""'  "$DC_STATE")
+    apply_zai_env "$key" "$o" "$s" "$h"
+    echo "Re-applied to settings.json (currently in zai mode)."
   fi
 }
 
 cmd_list_models() {
+  local target="${1:-openrouter}"
+  case "$target" in
+    openrouter)
 cat <<EOF
-gemini-3.1-pro    google/gemini-3.1-pro-preview
-gpt-5.4           openai/gpt-5.4
-glm-5.1           z-ai/glm-5.1
+OpenRouter aliases (use --opus-model/--sonnet-model/--haiku-model):
+  gemini-3.1-pro    google/gemini-3.1-pro-preview
+  gpt-5.4           openai/gpt-5.4
+  glm-5.1           z-ai/glm-5.1
+  glm-4.5-air       z-ai/glm-4.5-air
+  glm-4.6           z-ai/glm-4.6
+  sonnet-4.6        anthropic/claude-sonnet-4.6
+  opus-4.7          anthropic/claude-opus-4.7
+  haiku-4.5         anthropic/claude-haiku-4.5
+
+Or pass any full OpenRouter ID (vendor/model).
+
+Defaults (when no --*-model given):
+  Opus   = $OR_DEFAULT_OPUS
+  Sonnet = $OR_DEFAULT_SONNET
+  Haiku  = $OR_DEFAULT_HAIKU
 EOF
+      ;;
+    zai)
+cat <<EOF
+Z.AI models (pass the ID directly; no aliases):
+  GLM-5.1           latest flagship (recommended for Opus/Sonnet)
+  GLM-5-Turbo       fast & cheap (recommended for Haiku)
+  GLM-4.7           previous flagship
+  GLM-4.5-Air       lightweight
+  GLM-4.6           mid-tier
+
+Default behavior: leave the slot empty -> server-side routing
+(z.ai picks a GLM model server-side, auto-tracking new releases).
+This matches the behavior of z.ai's official install script.
+EOF
+      ;;
+    *) echo "ERROR: unknown target '$target' (use openrouter|zai)" >&2; return 2 ;;
+  esac
 }
 
 main() {
@@ -330,10 +573,11 @@ main() {
   local cmd="$1"; shift
   case "$cmd" in
     openrouter)   cmd_openrouter "$@" ;;
+    zai)          cmd_zai "$@" ;;
     claude)       cmd_claude "$@" ;;
     status)       cmd_status "$@" ;;
     set-key)      cmd_set_key "$@" ;;
-    list-models)  cmd_list_models ;;
+    list-models)  cmd_list_models "$@" ;;
     help|-h|--help) usage ;;
     *) echo "ERROR: unknown command '$cmd'" >&2; usage; exit 1 ;;
   esac

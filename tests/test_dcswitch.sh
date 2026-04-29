@@ -47,7 +47,7 @@ teardown_sandbox() {
 test_status_initial() {
   local out
   out=$("$BIN" status 2>&1)
-  grep -q "mode         : claude" <<<"$out" && grep -q "key saved    : no" <<<"$out"
+  grep -q "mode         : claude" <<<"$out" && grep -q "or  key      : no" <<<"$out"
 }
 
 test_set_key_saves() {
@@ -60,7 +60,7 @@ test_set_key_saves() {
 test_set_key_persists() {
   local out
   out=$("$BIN" status 2>&1)
-  grep -q "key saved    : yes" <<<"$out"
+  grep -q "or  key      : yes" <<<"$out"
 }
 
 test_openrouter_with_alias_gpt() {
@@ -86,8 +86,9 @@ test_status_shows_openrouter() {
   local out
   out=$("$BIN" status 2>&1)
   grep -q "mode         : openrouter" <<<"$out" && \
-    grep -q "model alias  : gpt-5.4" <<<"$out" && \
-    grep -q "model id     : openai/gpt-5.4" <<<"$out" && \
+    grep -q "opus model   : openai/gpt-5.4" <<<"$out" && \
+    grep -q "sonnet model : openai/gpt-5.4" <<<"$out" && \
+    grep -q "haiku model  : openai/gpt-5.4" <<<"$out" && \
     ! grep -q "sk-or-test-1234" <<<"$out"  # key should be redacted in output
 }
 
@@ -149,18 +150,29 @@ test_idempotent_claude() {
   grep -q "Already in claude mode" <<<"$out"
 }
 
-test_non_interactive_no_model_errors() {
-  # Pipe a closed stdin to ensure non-interactive
-  ! "$BIN" openrouter < /dev/null 2>/dev/null
+test_non_interactive_no_key_errors() {
+  # Non-interactive without any saved key must error (key file required)
+  local rc=0
+  rm -f "$HOME/.config/dual-claude/openrouter.key"
+  if "$BIN" openrouter --opus-model glm-5.1 < /dev/null 2>/dev/null; then
+    rc=1   # should have failed
+  fi
+  # Restore key for subsequent tests
+  printf '%s' "sk-or-test-1234" > "$HOME/.config/dual-claude/openrouter.key"
+  chmod 600 "$HOME/.config/dual-claude/openrouter.key"
+  return $rc
 }
 
 test_stash_restore_preexisting_anthropic_var() {
   # If user already had ANTHROPIC_API_KEY in settings.json, switching to openrouter
   # should stash it, then `claude` should restore it.
+  # Reset to claude mode first so the stash captures user's preexisting value cleanly.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+
   jq '.env.ANTHROPIC_API_KEY = "user-original-key"' "$HOME/.claude/settings.json" \
     > "$HOME/.claude/settings.json.tmp" && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
 
-  "$BIN" openrouter --model gpt-5.4 >/dev/null
+  "$BIN" openrouter --model gpt-5.4 < /dev/null >/dev/null 2>&1
   # In openrouter mode, our key wins (empty string per OpenRouter docs)
   local during
   during=$(jq -r '.env.ANTHROPIC_API_KEY' "$HOME/.claude/settings.json")
@@ -274,7 +286,7 @@ main() {
   run_test "claude_restore"                    test_claude_restore
   run_test "credentials_untouched"             test_credentials_untouched
   run_test "idempotent_claude"                 test_idempotent_claude
-  run_test "non_interactive_no_model_errors"   test_non_interactive_no_model_errors
+  run_test "non_interactive_no_key_errors"     test_non_interactive_no_key_errors
   run_test "stash_restore_preexisting"         test_stash_restore_preexisting_anthropic_var
   run_test "settings_valid_json"               test_settings_remains_valid_json
 
