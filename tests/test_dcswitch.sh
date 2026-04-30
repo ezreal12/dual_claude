@@ -419,6 +419,81 @@ test_external_mode_chain_no_leak() {
     "$HOME/.claude/settings.json" >/dev/null
 }
 
+# === OpenRouter new aliases ===
+
+test_or_alias_glm47() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --opus-model glm-4.7 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-4.7"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_alias_glm5turbo() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --sonnet-model glm-5-turbo < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_SONNET_MODEL == "z-ai/glm-5-turbo"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_alias_glm47flash() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --haiku-model glm-4.7-flash < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.7-flash"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+# === OpenRouter interactive menu (stdin injection) ===
+# [[ -t 0 ]] is false in a pipe, so we set DCSWITCH_FORCE_INTERACTIVE=1
+# to force the interactive branch. stdin lines are fed via printf.
+
+test_or_menu_opus_pick2() {
+  # "2\n\n\n": option 2 for Opus (z-ai/glm-4.7), Enter for Sonnet/Haiku (defaults)
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  printf '2\n\n\n' | DCSWITCH_FORCE_INTERACTIVE=1 "$BIN" openrouter 2>/dev/null || true
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-4.7"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_menu_sonnet_pick2() {
+  # "\n2\n\n": Enter for Opus (default), option 2 for Sonnet (z-ai/glm-5-turbo), Enter for Haiku
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  printf '\n2\n\n' | DCSWITCH_FORCE_INTERACTIVE=1 "$BIN" openrouter 2>/dev/null || true
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "z-ai/glm-5-turbo"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_menu_haiku_pick2() {
+  # "\n\n2\n": Enter for Opus/Sonnet (defaults), option 2 for Haiku (z-ai/glm-4.7-flash)
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  printf '\n\n2\n' | DCSWITCH_FORCE_INTERACTIVE=1 "$BIN" openrouter 2>/dev/null || true
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.7-flash"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_menu_direct_input() {
+  # Full model ID typed directly (not a number) as Opus choice
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  printf 'z-ai/glm-4.6\n\n\n' | DCSWITCH_FORCE_INTERACTIVE=1 "$BIN" openrouter 2>/dev/null || true
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-4.6"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_menu_enter_uses_default() {
+  # All Enter → all defaults applied (same as non-interactive, but via menu path)
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  printf '\n\n\n' | DCSWITCH_FORCE_INTERACTIVE=1 "$BIN" openrouter 2>/dev/null || true
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "z-ai/glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
 # === Run ===
 
 main() {
@@ -461,6 +536,16 @@ main() {
   run_test "preexisting_auth_token_restored_zai"  test_preexisting_auth_token_restored_zai
   run_test "zai_model_change_no_double_stash"     test_zai_model_change_no_double_stash
   run_test "full_cycle_credentials_invariant"     test_full_cycle_credentials_invariant
+
+  # OpenRouter: new GLM aliases + interactive menu
+  run_test "or_alias_glm47"                    test_or_alias_glm47
+  run_test "or_alias_glm5turbo"                test_or_alias_glm5turbo
+  run_test "or_alias_glm47flash"               test_or_alias_glm47flash
+  run_test "or_menu_opus_pick2"                test_or_menu_opus_pick2
+  run_test "or_menu_sonnet_pick2"              test_or_menu_sonnet_pick2
+  run_test "or_menu_haiku_pick2"               test_or_menu_haiku_pick2
+  run_test "or_menu_direct_input"              test_or_menu_direct_input
+  run_test "or_menu_enter_uses_default"        test_or_menu_enter_uses_default
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"

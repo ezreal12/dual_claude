@@ -57,6 +57,9 @@ resolve_model() {
     gemini-3.1-pro|gemini)         echo "google/gemini-3.1-pro-preview" ;;
     gpt-5.4|gpt|gpt5|gpt5.4)       echo "openai/gpt-5.4" ;;
     glm-5.1|glm|glm5|glm5.1)       echo "z-ai/glm-5.1" ;;
+    glm-5-turbo)                   echo "z-ai/glm-5-turbo" ;;
+    glm-4.7)                       echo "z-ai/glm-4.7" ;;
+    glm-4.7-flash)                 echo "z-ai/glm-4.7-flash" ;;
     glm-4.5-air|glm-air)           echo "z-ai/glm-4.5-air" ;;
     glm-4.6)                       echo "z-ai/glm-4.6" ;;
     sonnet|sonnet-4.6)             echo "anthropic/claude-sonnet-4.6" ;;
@@ -65,6 +68,10 @@ resolve_model() {
     */*)                           echo "$1" ;;
     *)                             return 1 ;;
   esac
+}
+
+is_interactive() {
+  [[ -t 0 ]] || [[ "${DCSWITCH_FORCE_INTERACTIVE:-}" == "1" ]]
 }
 
 usage() {
@@ -236,10 +243,10 @@ apply_zai_env() {
   done
 }
 
-# --- Interactive prompt helper ---
+# --- Interactive prompt helpers ---
 
 # prompt_slot LABEL DEFAULT_DISPLAY DEFAULT_VALUE
-# Print prompt to stderr, read from stdin, echo selected value (default if empty).
+# Free-text prompt (used by z.ai). Print prompt to stderr, read from stdin.
 prompt_slot() {
   local label="$1" default_display="$2" default_value="$3"
   printf "%-6s model [%s]: " "$label" "$default_display" >&2
@@ -247,6 +254,35 @@ prompt_slot() {
   read -r val
   if [[ -z "$val" ]]; then
     printf '%s' "$default_value"
+  else
+    printf '%s' "$val"
+  fi
+}
+
+# prompt_slot_menu LABEL DEFAULT_IDX model1 model2 model3...
+# Numbered menu prompt (used by OpenRouter). Prints menu to stderr, reads from stdin.
+# Empty input → default (option DEFAULT_IDX). Number → that option. Anything else → literal.
+prompt_slot_menu() {
+  local label="$1" default_idx="$2"; shift 2
+  local -a models=("$@")
+  local n=${#models[@]}
+
+  printf '\n%-6s model:\n' "$label" >&2
+  local i
+  for ((i=0; i<n; i++)); do
+    local marker=""
+    [[ $((i+1)) -eq "$default_idx" ]] && marker=" (default)"
+    printf '  %d) %s%s\n' $((i+1)) "${models[$i]}" "$marker" >&2
+  done
+  printf '  Choice [%d]: ' "$default_idx" >&2
+
+  local val
+  read -r val
+
+  if [[ -z "$val" ]]; then
+    printf '%s' "${models[$((default_idx-1))]}"
+  elif [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= n )); then
+    printf '%s' "${models[$((val-1))]}"
   else
     printf '%s' "$val"
   fi
@@ -303,11 +339,14 @@ cmd_openrouter() {
     opus="$resolved"; sonnet="$resolved"; haiku="$resolved"
   fi
 
-  # Interactive: prompt only for slots not given on the CLI
-  if [[ -t 0 ]] && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
-    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "$OR_DEFAULT_OPUS"   "$OR_DEFAULT_OPUS")
-    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "$OR_DEFAULT_SONNET" "$OR_DEFAULT_SONNET")
-    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "$OR_DEFAULT_HAIKU"  "$OR_DEFAULT_HAIKU")
+  # Interactive: numbered menu for slots not given on the CLI
+  if is_interactive && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
+    [[ -z "$opus"   ]] && opus=$(prompt_slot_menu   "Opus"   1 \
+      "z-ai/glm-5.1" "z-ai/glm-4.7" "anthropic/claude-opus-4.7")
+    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot_menu "Sonnet" 1 \
+      "anthropic/claude-sonnet-4.6" "z-ai/glm-5-turbo" "z-ai/glm-4.7")
+    [[ -z "$haiku"  ]] && haiku=$(prompt_slot_menu  "Haiku"  1 \
+      "z-ai/glm-4.5-air" "z-ai/glm-4.7-flash" "anthropic/claude-haiku-4.5")
   fi
 
   # Non-interactive fallback: use defaults
@@ -549,11 +588,14 @@ cmd_list_models() {
     openrouter)
 cat <<EOF
 OpenRouter aliases (use --opus-model/--sonnet-model/--haiku-model):
-  gemini-3.1-pro    google/gemini-3.1-pro-preview
-  gpt-5.4           openai/gpt-5.4
   glm-5.1           z-ai/glm-5.1
+  glm-5-turbo       z-ai/glm-5-turbo
+  glm-4.7           z-ai/glm-4.7
+  glm-4.7-flash     z-ai/glm-4.7-flash
   glm-4.5-air       z-ai/glm-4.5-air
   glm-4.6           z-ai/glm-4.6
+  gemini-3.1-pro    google/gemini-3.1-pro-preview
+  gpt-5.4           openai/gpt-5.4
   sonnet-4.6        anthropic/claude-sonnet-4.6
   opus-4.7          anthropic/claude-opus-4.7
   haiku-4.5         anthropic/claude-haiku-4.5
@@ -564,6 +606,11 @@ Defaults (when no --*-model given):
   Opus   = $OR_DEFAULT_OPUS
   Sonnet = $OR_DEFAULT_SONNET
   Haiku  = $OR_DEFAULT_HAIKU
+
+Interactive menu options (shown when no --*-model flags given):
+  Opus:   1) z-ai/glm-5.1  2) z-ai/glm-4.7  3) anthropic/claude-opus-4.7
+  Sonnet: 1) anthropic/claude-sonnet-4.6  2) z-ai/glm-5-turbo  3) z-ai/glm-4.7
+  Haiku:  1) z-ai/glm-4.5-air  2) z-ai/glm-4.7-flash  3) anthropic/claude-haiku-4.5
 EOF
       ;;
     zai)

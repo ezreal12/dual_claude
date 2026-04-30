@@ -53,6 +53,9 @@ function Resolve-Model {
     '^(gemini-3\.1-pro|gemini)$'      { 'google/gemini-3.1-pro-preview'; return }
     '^(gpt-5\.4|gpt|gpt5|gpt5\.4)$'   { 'openai/gpt-5.4'; return }
     '^(glm-5\.1|glm|glm5|glm5\.1)$'   { 'z-ai/glm-5.1'; return }
+    '^glm-5-turbo$'                   { 'z-ai/glm-5-turbo'; return }
+    '^glm-4\.7$'                      { 'z-ai/glm-4.7'; return }
+    '^glm-4\.7-flash$'                { 'z-ai/glm-4.7-flash'; return }
     '^(glm-4\.5-air|glm-air)$'        { 'z-ai/glm-4.5-air'; return }
     '^glm-4\.6$'                      { 'z-ai/glm-4.6'; return }
     '^(sonnet|sonnet-4\.6)$'          { 'anthropic/claude-sonnet-4.6'; return }
@@ -256,12 +259,30 @@ function Read-SecretInput {
   finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 
-# Read-SlotModel LABEL DEFAULT_DISPLAY DEFAULT_VALUE
+# Read-SlotModel LABEL DEFAULT_DISPLAY DEFAULT_VALUE  (used by z.ai — free text)
 function Read-SlotModel {
   param([string] $Label, [string] $DefaultDisplay, [string] $DefaultValue)
   $prompt = ('{0,-6} model [{1}]' -f $Label, $DefaultDisplay)
   $val = Read-Host $prompt
   if ([string]::IsNullOrEmpty($val)) { return $DefaultValue }
+  return $val
+}
+
+# Read-SlotMenu LABEL DefaultIdx models[]  (used by OpenRouter — numbered menu)
+# Empty input → option DefaultIdx. Number → that option. Anything else → literal.
+function Read-SlotMenu {
+  param([string] $Label, [int] $DefaultIdx, [string[]] $Models)
+  Write-Host "`n$($Label.PadRight(6)) model:"
+  for ($i = 0; $i -lt $Models.Count; $i++) {
+    $marker = if ($i + 1 -eq $DefaultIdx) { ' (default)' } else { '' }
+    Write-Host ("  {0}) {1}{2}" -f ($i + 1), $Models[$i], $marker)
+  }
+  $val = Read-Host ("  Choice [{0}]" -f $DefaultIdx)
+  if ([string]::IsNullOrEmpty($val)) { return $Models[$DefaultIdx - 1] }
+  $n = 0
+  if ([int]::TryParse($val, [ref] $n) -and $n -ge 1 -and $n -le $Models.Count) {
+    return $Models[$n - 1]
+  }
   return $val
 }
 
@@ -313,9 +334,9 @@ function Invoke-OpenRouter {
   }
 
   if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
-    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   $OR_DEFAULT_OPUS   $OR_DEFAULT_OPUS }
-    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' $OR_DEFAULT_SONNET $OR_DEFAULT_SONNET }
-    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  $OR_DEFAULT_HAIKU  $OR_DEFAULT_HAIKU }
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotMenu 'Opus'   1 @('z-ai/glm-5.1', 'z-ai/glm-4.7', 'anthropic/claude-opus-4.7') }
+    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotMenu 'Sonnet' 1 @('anthropic/claude-sonnet-4.6', 'z-ai/glm-5-turbo', 'z-ai/glm-4.7') }
+    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotMenu 'Haiku'  1 @('z-ai/glm-4.5-air', 'z-ai/glm-4.7-flash', 'anthropic/claude-haiku-4.5') }
   }
 
   if (-not $a.Opus)   { $a.Opus   = $OR_DEFAULT_OPUS }
@@ -541,6 +562,9 @@ OpenRouter aliases (use --opus-model/--sonnet-model/--haiku-model):
   gemini-3.1-pro    google/gemini-3.1-pro-preview
   gpt-5.4           openai/gpt-5.4
   glm-5.1           z-ai/glm-5.1
+  glm-5-turbo       z-ai/glm-5-turbo
+  glm-4.7           z-ai/glm-4.7
+  glm-4.7-flash     z-ai/glm-4.7-flash
   glm-4.5-air       z-ai/glm-4.5-air
   glm-4.6           z-ai/glm-4.6
   sonnet-4.6        anthropic/claude-sonnet-4.6
@@ -553,6 +577,11 @@ Defaults (when no --*-model given):
   Opus   = $OR_DEFAULT_OPUS
   Sonnet = $OR_DEFAULT_SONNET
   Haiku  = $OR_DEFAULT_HAIKU
+
+Interactive menu options (when no flags given, terminal detected):
+  Opus:   z-ai/glm-5.1 (default), z-ai/glm-4.7, anthropic/claude-opus-4.7
+  Sonnet: anthropic/claude-sonnet-4.6 (default), z-ai/glm-5-turbo, z-ai/glm-4.7
+  Haiku:  z-ai/glm-4.5-air (default), z-ai/glm-4.7-flash, anthropic/claude-haiku-4.5
 "@
     }
     'zai' {
