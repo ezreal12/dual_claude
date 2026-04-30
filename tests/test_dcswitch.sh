@@ -196,26 +196,38 @@ test_zai_set_key_saves() {
     [[ "$(stat -c %a "$HOME/.config/dual-claude/zai.key")" == "600" ]]
 }
 
-test_zai_default_server_side() {
-  # First go back to claude to clear any prior overrides, then enter zai non-interactively
+test_zai_defaults_applied() {
+  # Non-interactive dcswitch zai must apply the official z.ai recommended defaults:
+  # Opus=glm-5.1, Sonnet=glm-5-turbo, Haiku=glm-4.5-air
   "$BIN" claude < /dev/null >/dev/null 2>&1 || true
   "$BIN" zai --key zai-test-abc123 < /dev/null >/dev/null 2>&1
   jq -e '.env.ANTHROPIC_BASE_URL == "https://api.z.ai/api/anthropic"
          and .env.ANTHROPIC_AUTH_TOKEN == "zai-test-abc123"
          and .env.API_TIMEOUT_MS == "3000000"
          and .env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC == "1"
-         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
-         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
-         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null' \
+         and .env.ANTHROPIC_DEFAULT_OPUS_MODEL == "glm-5.1"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "glm-5-turbo"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_zai_explicit_overrides_default() {
+  # Explicit --*-model flags must override the defaults
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --key zai-test-abc123 --opus-model glm-4.7 --sonnet-model glm-4.5-air < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "glm-4.7"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "glm-4.5-air"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "glm-4.5-air"' \
     "$HOME/.claude/settings.json" >/dev/null
 }
 
 test_zai_explicit_opus_only() {
+  # When only --opus-model given, opus uses explicit value; sonnet/haiku use defaults
   "$BIN" claude < /dev/null >/dev/null 2>&1 || true
   "$BIN" zai --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
   jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "GLM-5.1"
-         and (.env.ANTHROPIC_DEFAULT_SONNET_MODEL // null) == null
-         and (.env.ANTHROPIC_DEFAULT_HAIKU_MODEL // null) == null' \
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "glm-5-turbo"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "glm-4.5-air"' \
     "$HOME/.claude/settings.json" >/dev/null
 }
 
@@ -224,7 +236,7 @@ test_zai_status() {
   out=$("$BIN" status 2>&1)
   grep -q "mode         : zai" <<<"$out" && \
     grep -q "opus model   : GLM-5.1" <<<"$out" && \
-    grep -q "sonnet model : (server-side routing)" <<<"$out"
+    grep -q "sonnet model : glm-5-turbo" <<<"$out"
 }
 
 test_openrouter_slot_split() {
@@ -432,7 +444,8 @@ main() {
 
   # New: z.ai mode + per-slot mapping + new defaults
   run_test "zai_set_key_saves"                 test_zai_set_key_saves
-  run_test "zai_default_server_side"           test_zai_default_server_side
+  run_test "zai_defaults_applied"              test_zai_defaults_applied
+  run_test "zai_explicit_overrides_default"    test_zai_explicit_overrides_default
   run_test "zai_explicit_opus_only"            test_zai_explicit_opus_only
   run_test "zai_status"                        test_zai_status
   run_test "openrouter_slot_split"             test_openrouter_slot_split

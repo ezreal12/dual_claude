@@ -25,6 +25,12 @@ $OR_DEFAULT_OPUS   = 'z-ai/glm-5.1'
 $OR_DEFAULT_SONNET = 'anthropic/claude-sonnet-4.6'
 $OR_DEFAULT_HAIKU  = 'z-ai/glm-4.5-air'
 
+# Per-slot defaults for z.ai (z.ai official recommended explicit mapping).
+# Server-side routing defaults to GLM-4.7, not GLM-5.1, so we set these explicitly.
+$ZAI_DEFAULT_OPUS   = 'glm-5.1'
+$ZAI_DEFAULT_SONNET = 'glm-5-turbo'
+$ZAI_DEFAULT_HAIKU  = 'glm-4.5-air'
+
 $MANAGED_KEYS = @(
   'ANTHROPIC_BASE_URL'
   'ANTHROPIC_AUTH_TOKEN'
@@ -371,12 +377,16 @@ function Invoke-Zai {
     Save-ZaiKey -Key $savedKey
   }
 
-  # Empty stays empty (server-side routing) for non-interactive; interactive prompt fills if all empty.
+  # Interactive: prompt for any slot not given on the CLI; Enter = use z.ai recommended default.
   if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
-    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   'server-side routing' '' }
-    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' 'server-side routing' '' }
-    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  'server-side routing' '' }
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   $ZAI_DEFAULT_OPUS   $ZAI_DEFAULT_OPUS }
+    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' $ZAI_DEFAULT_SONNET $ZAI_DEFAULT_SONNET }
+    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  $ZAI_DEFAULT_HAIKU  $ZAI_DEFAULT_HAIKU }
   }
+  # Non-interactive fallback: apply z.ai recommended defaults for unset slots
+  if (-not $a.Opus)   { $a.Opus   = $ZAI_DEFAULT_OPUS }
+  if (-not $a.Sonnet) { $a.Sonnet = $ZAI_DEFAULT_SONNET }
+  if (-not $a.Haiku)  { $a.Haiku  = $ZAI_DEFAULT_HAIKU }
 
   $state = Get-StateObject
   if ($state.mode -eq 'claude') {
@@ -548,15 +558,19 @@ Defaults (when no --*-model given):
     'zai' {
       @"
 Z.AI models (pass the ID directly; no aliases):
-  GLM-5.1           latest flagship (recommended for Opus/Sonnet)
-  GLM-5-Turbo       fast & cheap (recommended for Haiku)
-  GLM-4.7           previous flagship
-  GLM-4.5-Air       lightweight
-  GLM-4.6           mid-tier
+  glm-5.1           latest flagship (Opus default)
+  glm-5-turbo       fast & capable (Sonnet default)
+  glm-4.7           previous flagship
+  glm-4.5-air       lightweight (Haiku default)
+  glm-4.6           mid-tier
 
-Default behavior: leave the slot empty -> server-side routing
-(z.ai picks a GLM model server-side, auto-tracking new releases).
-This matches the behavior of z.ai's official install script.
+Defaults (when no --*-model given):
+  Opus   = $ZAI_DEFAULT_OPUS
+  Sonnet = $ZAI_DEFAULT_SONNET
+  Haiku  = $ZAI_DEFAULT_HAIKU
+
+Note: z.ai server-side routing defaults to GLM-4.7, not GLM-5.1.
+Explicit defaults are applied so you always get the recommended models.
 "@
     }
     default { throw "unknown target '$target' (use openrouter|zai)" }
@@ -577,7 +591,7 @@ Commands:
   dcswitch list-models [openrouter|zai]
 
 OpenRouter defaults: Opus=$OR_DEFAULT_OPUS, Sonnet=$OR_DEFAULT_SONNET, Haiku=$OR_DEFAULT_HAIKU
-Z.AI defaults: empty per-slot (= server-side routing).
+Z.AI defaults: Opus=$ZAI_DEFAULT_OPUS, Sonnet=$ZAI_DEFAULT_SONNET, Haiku=$ZAI_DEFAULT_HAIKU
 
 Storage:
   $DC_DIR

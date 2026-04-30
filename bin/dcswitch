@@ -33,6 +33,12 @@ OR_DEFAULT_OPUS="z-ai/glm-5.1"
 OR_DEFAULT_SONNET="anthropic/claude-sonnet-4.6"
 OR_DEFAULT_HAIKU="z-ai/glm-4.5-air"
 
+# Per-slot defaults for z.ai (z.ai official recommended explicit mapping).
+# Server-side routing defaults to GLM-4.7, not GLM-5.1, so we set these explicitly.
+ZAI_DEFAULT_OPUS="glm-5.1"
+ZAI_DEFAULT_SONNET="glm-5-turbo"
+ZAI_DEFAULT_HAIKU="glm-4.5-air"
+
 # Keys we manage in settings.json. Stashed on switch-in, restored on switch-out.
 MANAGED_KEYS=(
   ANTHROPIC_BASE_URL
@@ -382,13 +388,16 @@ cmd_zai() {
     save_zai_key "$saved_key"
   fi
 
-  # Interactive: prompt for any slot not given on the CLI; empty input = server-side routing
+  # Interactive: prompt for any slot not given on the CLI; Enter = use z.ai recommended default
   if [[ -t 0 ]] && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
-    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "server-side routing" "")
-    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "server-side routing" "")
-    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "server-side routing" "")
+    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "$ZAI_DEFAULT_OPUS"   "$ZAI_DEFAULT_OPUS")
+    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "$ZAI_DEFAULT_SONNET" "$ZAI_DEFAULT_SONNET")
+    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "$ZAI_DEFAULT_HAIKU"  "$ZAI_DEFAULT_HAIKU")
   fi
-  # Non-interactive fallback: empty stays empty (= server-side routing)
+  # Non-interactive fallback: apply z.ai recommended defaults for unset slots
+  : "${opus:=$ZAI_DEFAULT_OPUS}"
+  : "${sonnet:=$ZAI_DEFAULT_SONNET}"
+  : "${haiku:=$ZAI_DEFAULT_HAIKU}"
 
   local current_mode
   current_mode=$(jq -r '.mode' "$DC_STATE")
