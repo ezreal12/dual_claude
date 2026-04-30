@@ -1,6 +1,13 @@
 # 작업 이력
 
 ## 2026-04-30
+- **OpenRouter 모드에 GLM 별칭 + 번호 메뉴 인터랙티브 선택 추가** (commit `82446be`)
+  - `resolve_model` / `Resolve-Model`: `glm-5-turbo`, `glm-4.7`, `glm-4.7-flash` 별칭 추가
+  - `prompt_slot_menu` / `Read-SlotMenu`: 슬롯별 번호 메뉴 (Opus/Sonnet/Haiku 각기 다른 3선택지)
+  - `is_interactive()` 헬퍼: `DCSWITCH_FORCE_INTERACTIVE=1`으로 테스트 하네스에서 인터랙티브 경로 강제 진입 가능
+  - `list-models` 출력에 새 별칭 및 메뉴 선택지 반영
+  - TDD: RED 8개 추가 → 구현 → 40/40 PASS
+
 - **z.ai 모드 기본 모델을 서버 라우팅 → 명시 기본값으로 변경** (commit `b8e7b28`)
   - 배경: z.ai 서버 사이드 라우팅은 GLM-4.7 반환, GLM-5.1 아님 (z.ai 공식 문서로 검증)
   - z.ai 공식 권장 매핑 적용: Opus=`glm-5.1`, Sonnet=`glm-5-turbo`, Haiku=`glm-4.5-air`
