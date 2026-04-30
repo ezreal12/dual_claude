@@ -1,5 +1,13 @@
 # 작업 이력
 
+## 2026-04-30
+- **z.ai 모드 기본 모델을 서버 라우팅 → 명시 기본값으로 변경** (commit `b8e7b28`)
+  - 배경: z.ai 서버 사이드 라우팅은 GLM-4.7 반환, GLM-5.1 아님 (z.ai 공식 문서로 검증)
+  - z.ai 공식 권장 매핑 적용: Opus=`glm-5.1`, Sonnet=`glm-5-turbo`, Haiku=`glm-4.5-air`
+  - bash + PS1 양쪽에 `ZAI_DEFAULT_OPUS/SONNET/HAIKU` 상수 추가
+  - 비인터랙티브 폴백 및 인터랙티브 프롬프트 기본값 모두 업데이트
+  - TDD: RED 테스트 4개 추가 → 구현 → 32/32 PASS
+
 ## 2026-04-29
 - **dcswitch에 z.ai 모드 추가 + 슬롯별 매핑 + Windows 포팅** (commits `016ac68`, `7612684`, `3c31071`, `baaa6fe`)
   - `dcswitch zai` 신규: z.ai 공식 `claude_code_zai_env.sh`와 동등한 4개 env(`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `API_TIMEOUT_MS`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) 설정 + 빈 슬롯 시 `ANTHROPIC_DEFAULT_*_MODEL` **부재**(서버 사이드 라우팅)
