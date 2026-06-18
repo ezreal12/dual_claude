@@ -50,19 +50,21 @@ function Test-Interactive {
 function Resolve-Model {
   param([string] $Alias)
   switch -Regex ($Alias) {
-    '^(gemini-3\.1-pro|gemini)$'      { 'google/gemini-3.1-pro-preview'; return }
-    '^(gpt-5\.4|gpt|gpt5|gpt5\.4)$'   { 'openai/gpt-5.4'; return }
-    '^(glm-5\.1|glm|glm5|glm5\.1)$'   { 'z-ai/glm-5.1'; return }
-    '^glm-5-turbo$'                   { 'z-ai/glm-5-turbo'; return }
-    '^glm-4\.7$'                      { 'z-ai/glm-4.7'; return }
-    '^glm-4\.7-flash$'                { 'z-ai/glm-4.7-flash'; return }
-    '^(glm-4\.5-air|glm-air)$'        { 'z-ai/glm-4.5-air'; return }
-    '^glm-4\.6$'                      { 'z-ai/glm-4.6'; return }
-    '^(sonnet|sonnet-4\.6)$'          { 'anthropic/claude-sonnet-4.6'; return }
-    '^(opus|opus-4\.7)$'              { 'anthropic/claude-opus-4.7'; return }
-    '^(haiku|haiku-4\.5)$'            { 'anthropic/claude-haiku-4.5'; return }
-    '/'                               { $Alias; return }
-    default                           { throw "unknown model alias '$Alias'" }
+    '^(gemini-3\.1-pro|gemini)$'                    { 'google/gemini-3.1-pro-preview'; return }
+    '^(gpt-5\.4|gpt|gpt5|gpt5\.4)$'                { 'openai/gpt-5.4'; return }
+    '^(deepseek-v4-flash|deepseek-flash)$'          { 'deepseek/deepseek-v4-flash'; return }
+    '^(deepseek-v4-pro|deepseek-pro)$'              { 'deepseek/deepseek-v4-pro'; return }
+    '^(glm-5\.1|glm|glm5|glm5\.1)$'                { 'z-ai/glm-5.1'; return }
+    '^glm-5-turbo$'                                 { 'z-ai/glm-5-turbo'; return }
+    '^glm-4\.7$'                                    { 'z-ai/glm-4.7'; return }
+    '^glm-4\.7-flash$'                              { 'z-ai/glm-4.7-flash'; return }
+    '^(glm-4\.5-air|glm-air)$'                      { 'z-ai/glm-4.5-air'; return }
+    '^glm-4\.6$'                                    { 'z-ai/glm-4.6'; return }
+    '^(sonnet|sonnet-4\.6)$'                        { 'anthropic/claude-sonnet-4.6'; return }
+    '^(opus|opus-4\.7)$'                            { 'anthropic/claude-opus-4.7'; return }
+    '^(haiku|haiku-4\.5)$'                          { 'anthropic/claude-haiku-4.5'; return }
+    '/'                                             { $Alias; return }
+    default                                         { throw "unknown model alias '$Alias'" }
   }
 }
 
@@ -193,6 +195,7 @@ function Apply-OpenRouterEnv {
   Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_OPUS_MODEL'   -Value $Opus
   Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_SONNET_MODEL' -Value $Sonnet
   Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_HAIKU_MODEL'  -Value $Haiku
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_CUSTOM_MODEL_OPTION'  -Value $Opus
   Save-SettingsObject -Settings $settings
 }
 
@@ -334,7 +337,7 @@ function Invoke-OpenRouter {
   }
 
   if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
-    if (-not $a.Opus)   { $a.Opus   = Read-SlotMenu 'Opus'   1 @('z-ai/glm-5.1', 'z-ai/glm-4.7', 'anthropic/claude-opus-4.7') }
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotMenu 'Opus'   1 @('z-ai/glm-5.1', 'z-ai/glm-4.7', 'anthropic/claude-opus-4.7', 'deepseek/deepseek-v4-flash') }
     if (-not $a.Sonnet) { $a.Sonnet = Read-SlotMenu 'Sonnet' 1 @('anthropic/claude-sonnet-4.6', 'z-ai/glm-5-turbo', 'z-ai/glm-4.7') }
     if (-not $a.Haiku)  { $a.Haiku  = Read-SlotMenu 'Haiku'  1 @('z-ai/glm-4.5-air', 'z-ai/glm-4.7-flash', 'anthropic/claude-haiku-4.5') }
   }

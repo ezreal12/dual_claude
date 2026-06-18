@@ -494,6 +494,38 @@ test_or_menu_enter_uses_default() {
     "$HOME/.claude/settings.json" >/dev/null
 }
 
+test_or_alias_deepseek_flash() {
+  # deepseek-v4-flash alias must resolve to deepseek/deepseek-v4-flash
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --opus-model deepseek-v4-flash < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "deepseek/deepseek-v4-flash"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_custom_model_option_set() {
+  # ANTHROPIC_CUSTOM_MODEL_OPTION must be set to the opus model after openrouter switch
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter --opus-model glm-5.1 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_CUSTOM_MODEL_OPTION == "z-ai/glm-5.1"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_or_deepseek_full_cycle() {
+  # Full scenario: deepseek/deepseek-v4-flash as opus sets both
+  # ANTHROPIC_DEFAULT_OPUS_MODEL and ANTHROPIC_CUSTOM_MODEL_OPTION
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" openrouter \
+    --opus-model deepseek/deepseek-v4-flash \
+    --sonnet-model anthropic/claude-sonnet-4.6 \
+    --haiku-model glm-4.5-air \
+    < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "deepseek/deepseek-v4-flash"
+         and .env.ANTHROPIC_CUSTOM_MODEL_OPTION == "deepseek/deepseek-v4-flash"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "anthropic/claude-sonnet-4.6"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "z-ai/glm-4.5-air"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
 # === Run ===
 
 main() {
@@ -546,6 +578,11 @@ main() {
   run_test "or_menu_haiku_pick2"               test_or_menu_haiku_pick2
   run_test "or_menu_direct_input"              test_or_menu_direct_input
   run_test "or_menu_enter_uses_default"        test_or_menu_enter_uses_default
+
+  # DeepSeek: alias resolution + ANTHROPIC_CUSTOM_MODEL_OPTION
+  run_test "or_alias_deepseek_flash"           test_or_alias_deepseek_flash
+  run_test "or_custom_model_option_set"        test_or_custom_model_option_set
+  run_test "or_deepseek_full_cycle"            test_or_deepseek_full_cycle
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"
