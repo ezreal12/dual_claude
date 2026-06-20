@@ -4,6 +4,23 @@
 
 ---
 
+## LRN-20260618-001: ANTHROPIC_CUSTOM_MODEL_OPTION 없으면 비-Anthropic 모델 ID cycling loop
+
+**증상**
+`dcswitch openrouter --opus-model deepseek/deepseek-v4-flash` 실행 후 Claude Code가 cycling loop (무한 재시도) 상태가 됨.
+
+**원인**
+`ANTHROPIC_CUSTOM_MODEL_OPTION`이 `MANAGED_KEYS` 배열에는 있었지만 (항상 의도했던 변수), `apply_openrouter_env()` / `Apply-OpenRouterEnv` 함수에서 실제로 쓰지 않았음. 이 변수가 없으면 Claude Code가 `/model` 픽커에서 비-Anthropic 모델 ID(`vendor/model` 형식)를 `availableModels` allowlist 검증으로 거부하고 재시도를 반복함.
+
+**해결책**
+`ANTHROPIC_CUSTOM_MODEL_OPTION = $opus` 를 apply 함수에 추가. 공식 문서: "Claude Code skips validation for the model ID set in `ANTHROPIC_CUSTOM_MODEL_OPTION`, so you can use any string your API endpoint accepts."
+
+**교훈**
+- `MANAGED_KEYS`에 있다고 실제로 쓰이는 게 아님 — stash/restore 대상만 관리함
+- OpenRouter 모드에서 비표준 모델 ID를 쓸 때는 반드시 `ANTHROPIC_CUSTOM_MODEL_OPTION` 설정 필요
+
+---
+
 ## LRN-20260429-001: PowerShell 5.1 strict-mode + 빈 PSCustomObject의 `.PSObject.Properties.Name -contains` 패턴
 
 **증상**

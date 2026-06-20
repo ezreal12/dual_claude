@@ -1,5 +1,14 @@
 # 작업 이력
 
+## 2026-06-18
+- **deepseek cycling loop 원인 파악 + 수정** (commit `43a96c4`)
+  - 근본 원인: `ANTHROPIC_CUSTOM_MODEL_OPTION`이 `apply_openrouter_env()`에서 설정되지 않아 Claude Code가 비-Anthropic 모델 ID 검증 실패 → cycling loop
+  - bash + PS 양쪽 apply 함수에 `ANTHROPIC_CUSTOM_MODEL_OPTION = $opus` 추가
+  - `deepseek-v4-flash` / `deepseek-v4-pro` 별칭 추가 (bash + PS)
+  - 인터랙티브 메뉴 Opus 선택지에 `deepseek/deepseek-v4-flash` 추가
+  - 신규 테스트 3개 추가: `or_alias_deepseek_flash`, `or_custom_model_option_set`, `or_deepseek_full_cycle`
+  - 최종: 43/43 PASS
+
 ## 2026-04-30
 - **OpenRouter 모드에 GLM 별칭 + 번호 메뉴 인터랙티브 선택 추가** (commit `82446be`)
   - `resolve_model` / `Resolve-Model`: `glm-5-turbo`, `glm-4.7`, `glm-4.7-flash` 별칭 추가
