@@ -1,5 +1,20 @@
 # 작업 이력
 
+## 2026-08-18 (2)
+- **Claude Desktop 앱 미지원으로 확정 + README 수정 + PATH 영구 등록**
+  - 사용자 결정: Desktop 앱 내장 Claude Code(에이전트 모드) 지원 시도는 중단. `settings.json`을 dcswitch가 정확히 써도 Desktop 앱이 provider-routing env를 자체 관리·override하는 것으로 확인되어 반영 안 됨(GitHub headroomlabs-ai/headroom#869 근거) — 앞으로 dcswitch는 **터미널에서 실행하는 `claude` CLI 전용**으로 문서화
+  - `README.md` 수정: Windows 섹션에 `dcswitch.cmd` 명시 필수 안내(PowerShell이 확장자 없는 `dcswitch` 입력 시 `.cmd`보다 `.ps1`을 먼저 찾아 기본 실행 정책에 막히는 문제), PATH 영구 등록 명령 추가, Claude Desktop 앱 미지원 경고를 상단·Windows 섹션·알려진 제약 3곳에 명시
+  - 이 PC의 User PATH에 `bin\` 디렉토리 영구 등록 (`[Environment]::SetEnvironmentVariable(...,"User")`) — 새 터미널부터 `dcswitch.cmd` 그대로 사용 가능
+  - 상세: `.learnings/LEARNINGS.md` LRN-20260818-001, 이전 턴 웹 검색 근거([headroomlabs-ai/headroom#869](https://github.com/headroomlabs-ai/headroom/issues/869))
+
+## 2026-08-18
+- **Windows 11 호환성 검토 + `$Args` 파라미터명 충돌 버그 수정**
+  - 실제 Windows 11 PC(PowerShell 5.1.26100.9168)에서 sandbox `$env:USERPROFILE`로 `dcswitch.ps1` 전 경로 실행 검증
+  - 발견: `Parse-ModeArgs`/`Invoke-OpenRouter`/`Invoke-Zai`/`Set-ApiKey`/`List-Models` 5개 함수가 파라미터명을 PowerShell 자동 변수 `$Args`와 충돌시켜, 모든 CLI 플래그(`--opus-model`/`--sonnet-model`/`--haiku-model`/`--model`/`--key`)가 조용히 무시되는 버그 확인
+  - 수정: 5개 함수 + 호출부 전부 `$Args` → `$ArgList`로 변경
+  - 재검증: set-key(zai/openrouter) --key 플래그, zai/openrouter --opus-model 등 슬롯 플래그, status, list-models 위치 인자, claude 복귀까지 전부 정상 동작 확인 (EXIT=0)
+  - 상세: `.learnings/LEARNINGS.md` LRN-20260818-001
+
 ## 2026-06-18
 - **deepseek cycling loop 원인 파악 + 수정** (commit `43a96c4`)
   - 근본 원인: `ANTHROPIC_CUSTOM_MODEL_OPTION`이 `apply_openrouter_env()`에서 설정되지 않아 Claude Code가 비-Anthropic 모델 ID 검증 실패 → cycling loop

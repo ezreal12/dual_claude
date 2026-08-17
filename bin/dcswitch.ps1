@@ -293,28 +293,30 @@ function Format-Slot { param([string] $V) if ([string]::IsNullOrEmpty($V)) { '(s
 
 function Parse-ModeArgs {
   # Returns hashtable: Opus, Sonnet, Haiku, Key, LegacyModel
-  param([string[]] $Args)
+  # NOTE: parameter must NOT be named $Args — that collides with PowerShell's
+  # automatic $args variable and silently breaks -ArgList binding (see LEARNINGS).
+  param([string[]] $ArgList)
   $h = @{ Opus = ''; Sonnet = ''; Haiku = ''; Key = ''; LegacyModel = '' }
   $i = 0
-  while ($i -lt $Args.Count) {
-    switch ($Args[$i]) {
-      '--opus-model'   { $h.Opus       = $Args[$i + 1]; $i += 2; break }
-      '--sonnet-model' { $h.Sonnet     = $Args[$i + 1]; $i += 2; break }
-      '--haiku-model'  { $h.Haiku      = $Args[$i + 1]; $i += 2; break }
-      '--model'        { $h.LegacyModel = $Args[$i + 1]; $i += 2; break }
-      '--key'          { $h.Key        = $Args[$i + 1]; $i += 2; break }
+  while ($i -lt $ArgList.Count) {
+    switch ($ArgList[$i]) {
+      '--opus-model'   { $h.Opus       = $ArgList[$i + 1]; $i += 2; break }
+      '--sonnet-model' { $h.Sonnet     = $ArgList[$i + 1]; $i += 2; break }
+      '--haiku-model'  { $h.Haiku      = $ArgList[$i + 1]; $i += 2; break }
+      '--model'        { $h.LegacyModel = $ArgList[$i + 1]; $i += 2; break }
+      '--key'          { $h.Key        = $ArgList[$i + 1]; $i += 2; break }
       '-h'             { Show-Usage; exit 0 }
       '--help'         { Show-Usage; exit 0 }
-      default          { throw "unknown arg $($Args[$i])" }
+      default          { throw "unknown arg $($ArgList[$i])" }
     }
   }
   return $h
 }
 
 function Invoke-OpenRouter {
-  param([string[]] $Args)
+  param([string[]] $ArgList)
   Initialize-Dirs
-  $a = Parse-ModeArgs -Args $Args
+  $a = Parse-ModeArgs -ArgList $ArgList
 
   if ($a.Key) {
     Save-OrKey -Key $a.Key
@@ -382,9 +384,9 @@ Restart Claude Code (start a new session) for env vars to apply.
 }
 
 function Invoke-Zai {
-  param([string[]] $Args)
+  param([string[]] $ArgList)
   Initialize-Dirs
-  $a = Parse-ModeArgs -Args $Args
+  $a = Parse-ModeArgs -ArgList $ArgList
   if ($a.LegacyModel) { throw "--model is not supported in 'zai' mode; use per-slot flags." }
 
   if ($a.Key) {
@@ -505,18 +507,18 @@ settings     : $CC_SETTINGS
 }
 
 function Set-ApiKey {
-  param([string[]] $Args)
+  param([string[]] $ArgList)
   Initialize-Dirs
   $target = 'openrouter'
   $key = ''
   $i = 0
-  if ($Args.Count -gt 0 -and -not $Args[0].StartsWith('--')) {
-    $target = $Args[0]; $i = 1
+  if ($ArgList.Count -gt 0 -and -not $ArgList[0].StartsWith('--')) {
+    $target = $ArgList[0]; $i = 1
   }
-  while ($i -lt $Args.Count) {
-    switch ($Args[$i]) {
-      '--key'  { $key = $Args[$i + 1]; $i += 2; break }
-      default  { throw "unknown arg $($Args[$i])" }
+  while ($i -lt $ArgList.Count) {
+    switch ($ArgList[$i]) {
+      '--key'  { $key = $ArgList[$i + 1]; $i += 2; break }
+      default  { throw "unknown arg $($ArgList[$i])" }
     }
   }
 
@@ -556,8 +558,8 @@ function Set-ApiKey {
 }
 
 function List-Models {
-  param([string[]] $Args)
-  $target = if ($Args.Count -gt 0) { $Args[0] } else { 'openrouter' }
+  param([string[]] $ArgList)
+  $target = if ($ArgList.Count -gt 0) { $ArgList[0] } else { 'openrouter' }
   switch ($target) {
     'openrouter' {
       @"
@@ -636,12 +638,12 @@ if (-not $Command) { Show-Usage; exit 1 }
 
 try {
   switch ($Command) {
-    'openrouter'   { Invoke-OpenRouter -Args $Rest }
-    'zai'          { Invoke-Zai        -Args $Rest }
+    'openrouter'   { Invoke-OpenRouter -ArgList $Rest }
+    'zai'          { Invoke-Zai        -ArgList $Rest }
     'claude'       { Invoke-Claude }
     'status'       { Show-Status }
-    'set-key'      { Set-ApiKey  -Args $Rest }
-    'list-models'  { List-Models -Args $Rest }
+    'set-key'      { Set-ApiKey  -ArgList $Rest }
+    'list-models'  { List-Models -ArgList $Rest }
     'help'         { Show-Usage }
     '-h'           { Show-Usage }
     '--help'       { Show-Usage }

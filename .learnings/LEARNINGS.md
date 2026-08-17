@@ -4,6 +4,36 @@
 
 ---
 
+## LRN-20260818-001: PowerShell 함수 파라미터를 `$Args`로 선언하면 바인딩 자체가 조용히 실패
+
+**증상**
+Windows 11 (PowerShell 5.1.26100.9168)에서 `dcswitch.ps1`을 실제로 실행해 호환성 검증하던 중 발견. README가 안내하는 그대로 `dcswitch set-key zai --key <값>`을 실행하면 `--key required in non-interactive mode`로 실패. `dcswitch openrouter --opus-model ...` 등 플래그를 주는 모든 호출도 조용히 플래그가 무시됨(대화형 세션이면 프롬프트로 폴백, 비대화형이면 에러).
+
+**원인**
+`Parse-ModeArgs`, `Invoke-OpenRouter`, `Invoke-Zai`, `Set-ApiKey`, `List-Models` 5개 함수 모두 `param([string[]] $Args)`로 파라미터명을 `Args`로 선언하고 있었음. PowerShell은 `$Args`(대소문자 무관)를 "바인딩되지 않은 인자"를 담는 **자동 변수**로 항상 예약해 두는데, 함수가 같은 이름으로 명시적 파라미터를 선언하면 `-Args $Rest`처럼 이름을 지정해 호출해도 바인딩이 조용히 실패하고 함수 내부의 `$Args`는 항상 빈 배열이 됨 (에러도, 경고도 없음).
+
+최소 재현 스크립트로 확인:
+```powershell
+function Set-ApiKey { param([string[]] $Args) "Count=$($Args.Count)" }
+Set-ApiKey -Args @('zai','--key','x')   # Count=0  (버그)
+
+function Set-ApiKey { param([string[]] $ArgList) "Count=$($ArgList.Count)" }
+Set-ApiKey -ArgList @('zai','--key','x')  # Count=3  (정상)
+```
+
+**해결책**
+5개 함수 + 모든 호출부에서 파라미터명을 `$Args` → `$ArgList`로 일괄 변경 (`bin/dcswitch.ps1`). bash 버전(`bin/dcswitch`)은 위치 인자(`$1`/`$2`) 방식이라 해당 없음.
+
+**교훈**
+- PowerShell 자동 변수(`$Args`, `$_`, `$PSItem`, `$Input` 등)와 이름이 겹치는 파라미터/변수는 선언 자체는 에러 없이 통과하지만 바인딩이 조용히 깨질 수 있음 — 반드시 자동 변수 이름을 피할 것
+- 이 프로젝트는 Pester/Windows CI가 없어 "정적 검토만 완료"라고 기록된 코드([[project-purpose-analysis]] 6.1 한계점, LRN-20260429-001)는 실제로 Windows에서 한 번도 실행 안 됐을 가능성을 항상 의심할 것 — 실행 가능한 sandbox 환경이 있으면 반드시 실행해서 검증
+- 이번 버그는 두 이전 버그(LRN-20260429-001 strict-mode, LRN-20260618-001 CUSTOM_MODEL_OPTION)가 고쳐진 뒤에도 남아 있던 것 — "Windows 버그 다 고쳤다"는 가정 없이 매번 실제 실행 검증 필요
+
+**적용 범위**
+`bin/dcswitch.ps1` 전체. 실행 후 sandbox `$env:USERPROFILE`에서 zai/openrouter 모드 전환 + `--opus-model`/`--key` 플래그 + `status`/`claude` 복귀까지 전 경로 재검증 완료 (PowerShell 5.1, Windows 11).
+
+---
+
 ## LRN-20260618-001: ANTHROPIC_CUSTOM_MODEL_OPTION 없으면 비-Anthropic 모델 ID cycling loop
 
 **증상**

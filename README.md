@@ -1,6 +1,6 @@
 # dcswitch
 
-Claude Code의 모델/엔드포인트를 한 명령으로 **Anthropic 기본(구독/API)** ↔ **OpenRouter** ↔ **z.ai (GLM)** 사이에서 전환하는 CLI. Linux / macOS / Windows 동일 UX.
+Claude Code의 모델/엔드포인트를 한 명령으로 **Anthropic 기본(구독/API)** ↔ **OpenRouter** ↔ **z.ai (GLM)** 사이에서 전환하는 CLI. Linux / macOS / Windows 동일 UX. **터미널에서 실행하는 `claude` CLI 기준이며, Claude Desktop 앱에 내장된 Claude Code는 미지원입니다** (아래 [알려진 제약](#알려진-제약) 참고).
 
 ## 설치
 
@@ -23,14 +23,21 @@ dcswitch set-key zai        --key <Z.AI key>
 
 ```powershell
 # Powershell 5+ 또는 7+ (Win10 이후 기본 탑재)
-# bin\ 디렉토리를 PATH에 추가하면 cmd 래퍼가 PS1을 호출합니다.
+
+# PATH 등록 — 영구 등록 권장 (터미널 새로 열 때마다 다시 안 쳐도 됨)
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";C:\path\to\dual_claude\bin", "User")
+# 등록 직후에는 이미 열려 있는 터미널에 반영 안 됨 → 새 터미널 창을 열어야 적용됩니다.
+
+# 임시 등록 (현재 세션에만, 터미널 새로 열면 사라짐)
 $env:Path += ";C:\path\to\dual_claude\bin"
 
-dcswitch set-key openrouter --key sk-or-v1-...
-dcswitch set-key zai        --key <Z.AI key>
+dcswitch.cmd set-key openrouter --key sk-or-v1-...
+dcswitch.cmd set-key zai        --key <Z.AI key>
 ```
 
-`dcswitch.cmd`가 자동으로 `powershell -NoProfile -ExecutionPolicy Bypass`로 PS1을 실행하므로 PowerShell 실행 정책을 사용자가 변경할 필요가 없습니다.
+> **PowerShell에서는 반드시 `dcswitch.cmd`로 확장자를 붙여서 실행하세요.** `bin\`에는 `dcswitch`(bash), `dcswitch.ps1`, `dcswitch.cmd`가 같이 있는데, PowerShell은 확장자 없이 `dcswitch`만 치면 `.cmd`보다 `.ps1`을 먼저 찾아 직접 실행합니다. 이때 Windows 기본 스크립트 실행 정책(`Restricted`)에 막혀 `이 시스템에서 스크립트를 실행할 수 없으므로...` 에러가 납니다. `dcswitch.cmd`를 명시하면 그 안에서 `powershell -NoProfile -ExecutionPolicy Bypass`로 `.ps1`을 호출하므로 실행 정책을 바꿀 필요가 없습니다. **아래 모든 예시에서 PowerShell 사용자는 `dcswitch`를 `dcswitch.cmd`로 바꿔서 실행하세요.**
+
+> **Claude Desktop 앱(내장 Claude Code)에서는 동작하지 않습니다.** Desktop 앱의 에이전트 모드는 구독 OAuth 보호를 위해 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` 등 제공자 라우팅 관련 env를 자체 값으로 관리·override하는 것으로 확인되어, `settings.json`에 dcswitch가 값을 써도 무시됩니다. **터미널에서 직접 실행하는 `claude` CLI에서만 사용하세요.**
 
 ## 사용법
 
@@ -176,7 +183,8 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 - 비-Anthropic 모델(GPT/Gemini/GLM)은 Tool use, Thinking 블록 호환성에 일부 제약이 있을 수 있습니다 ([OpenRouter 안내](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)).
 - `ANTHROPIC_BASE_URL`이 비-Anthropic 호스트로 지정되면 MCP Tool Search가 기본 비활성화됩니다.
 - z.ai 측이 새 GLM 모델을 추가해도 사용자가 명시 매핑을 했다면 자동 반영되지 않습니다. **z.ai 공식 권고**: 가능하면 슬롯을 비워 서버 사이드 라우팅에 맡기세요.
-- Windows PowerShell 포팅은 환경에 PowerShell이 없는 빌드에서 정적 검토만 수행되었습니다. **Windows에서 자체 검증 후 사용 권장**.
+- **Claude Desktop 앱(내장 Claude Code / 에이전트 모드)은 미지원입니다.** Desktop 앱이 provider-routing env(`ANTHROPIC_BASE_URL` 등)를 구독 OAuth 보호 목적으로 자체 관리·override하는 것으로 확인되어, `settings.json`을 고쳐도 반영되지 않습니다. 터미널에서 실행하는 `claude` CLI에서만 정상 동작합니다.
+- Windows PowerShell 포팅은 실제 Windows 11 (PowerShell 5.1) 환경에서 zai/openrouter 전 경로(플래그 포함) 실행 검증 완료. 단, PowerShell에서는 반드시 `dcswitch.cmd`로 실행해야 합니다 (위 Windows 설치 섹션 참고).
 
 ## 테스트
 
