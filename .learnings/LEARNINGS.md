@@ -4,6 +4,62 @@
 
 ---
 
+## LRN-20260823-002: PowerShell `ValueFromRemainingArguments`는 인자가 0개면 `$null`을 바인딩
+
+**증상**
+`dcswitch zai`처럼 추가 플래그 없이 모드 명령만 실행하면 (비대화형 환경, 예: 파이프/스크립트) `The property 'Count' cannot be found on this object` 크래시. MiniMax 모드를 추가하며 `dcswitch minimax`를 테스트하다 처음 발견했지만, 재현해보니 기존 `zai`/`openrouter`도 동일하게 깨져 있었음 — MiniMax와 무관한 기존 버그.
+
+**원인**
+`[Parameter(ValueFromRemainingArguments = $true)] [string[]] $Rest`는 남는 위치 인자가 **0개**일 때 `@()`가 아니라 `$null`을 바인딩한다. `Set-StrictMode -Version Latest` 하에서 `$null.Count`는 예외를 던짐. `Invoke-Zai -ArgList $Rest` → `Parse-ModeArgs -ArgList $ArgList` → `while ($i -lt $ArgList.Count)`에서 크래시.
+
+**해결**
+스크립트 최상단, `Set-StrictMode` 직후에 한 줄로 정규화:
+```powershell
+if ($null -eq $Rest) { $Rest = @() }
+```
+개별 함수마다 널 체크를 넣는 대신 진입점 한 곳에서 막는 게 맞음 — `$Rest`에서 파생되는 모든 하위 `-ArgList` 호출에 자동으로 적용됨.
+
+**교훈**
+- PowerShell 배열 타입 파라미터([string[]] 등)는 "0개 바인딩"과 "빈 배열"을 구분하지 않는다고 가정하면 안 됨 — 자동 변수/리메이닝 인자는 특히 `$null`을 돌려줄 수 있음
+- 이전 세션에서 "Windows에서 정적 검토만 했다"고 기록된 코드는, 이후 실제 실행 검증을 거쳤어도 **아직 안 밟아본 인자 조합**(이번엔 "인자 0개")에 새 버그가 남아있을 수 있음 — 커버리지를 넓힐 때마다 재검증
+
+**적용 범위**
+`bin/dcswitch.ps1` 전체 (진입점 한 곳 수정으로 zai/openrouter/minimax/set-key/list-models 전부 해결).
+
+---
+
+## LRN-20260823-001: jq `select(.key | A or .key == B)`는 `.key`가 파이프 스코프에 갇혀서 크래시
+
+**증상**
+`dcswitch status`가 z.ai/minimax 모드에서 `Cannot index string with string ("key")` 에러로 죽음 (exit 5). z.ai 모드용 `API_TIMEOUT_MS`/`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 필터링 코드가 z.ai 모드 추가 시점부터 있었던 것으로 보이는, 오래된 pre-existing 버그. MiniMax의 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`를 같은 필터에 추가하려다 발견.
+
+**원인**
+```jq
+.env | with_entries(select(.key | startswith("ANTHROPIC_") or .key == "API_TIMEOUT_MS"))
+```
+jq의 `|`는 `or`/`==`보다 우선순위가 **낮음**. 따라서 이 표현식은
+`.key | (startswith("ANTHROPIC_") or (.key == "API_TIMEOUT_MS"))`로 파싱됨 —
+즉 `.key` 파이프 뒤의 `or` 전체가 그 파이프 스코프 안에 들어가버려서, `.key == "API_TIMEOUT_MS"`의 `.`(현재 입력)이 원본 `{key,value}` 객체가 아니라 **앞선 `.key`가 뽑아낸 문자열**이 됨. 그 문자열에 다시 `.key`를 시도하니 "Cannot index string with string" 에러.
+`or`가 첫 조건에서 `true`로 단락(short-circuit)되는 엔트리(키가 `ANTHROPIC_`로 시작)는 무사히 통과하고, `false`로 넘어가는 엔트리(`API_TIMEOUT_MS` 등)에서만 터지는 게 함정 — 부분적으로만 작동해서 더 눈에 안 띔.
+
+기존 테스트(`test_zai_status`)가 이 버그를 못 잡은 이유: `cmd_status`는 mode/opus/sonnet/haiku 줄을 먼저 출력한 뒤 이 jq를 호출하므로, `set -euo pipefail`로 죽어도 앞부분 출력은 이미 flush됨. 테스트는 그 앞부분 grep만 검증했지 뒤에 나오는 JSON dump 내용은 한 번도 검증한 적이 없었음.
+
+**해결**
+파이프 스코프를 괄호로 명시적으로 좁힘:
+```jq
+select((.key | startswith("ANTHROPIC_")) or .key == "API_TIMEOUT_MS" or ...)
+```
+
+**교훈**
+- jq에서 `A | B or C`처럼 파이프 뒤에 `or`/`and` 체인을 쓸 때는 **항상 괄호로 파이프 범위를 명시**할 것 — `|`가 `or`보다 낮은 우선순위라는 게 전혀 직관적이지 않음
+- "일부 입력에서만 실패하는" 버그는 `or`/`and` 단락 평가 때문에 숨어있을 수 있음 — 첫 절이 참인 케이스만 테스트하면 절대 못 잡음
+- 출력 로직을 테스트할 땐 "먼저 출력되는 부분"만 grep하지 말고 **전체 exit code**와 **마지막에 출력되는 내용**까지 검증할 것 (이번에 `status_env_dump_no_crash_*` 테스트로 보강)
+
+**적용 범위**
+`bin/dcswitch`(bash)의 `cmd_status`. PowerShell판(`Show-Status`)은 `foreach` + `-or`로 구현돼 있어 이 클래스의 버그 자체가 없음.
+
+---
+
 ## LRN-20260818-001: PowerShell 함수 파라미터를 `$Args`로 선언하면 바인딩 자체가 조용히 실패
 
 **증상**

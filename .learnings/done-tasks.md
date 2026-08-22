@@ -1,5 +1,18 @@
 # 작업 이력
 
+## 2026-08-23
+- **MiniMax 모드 추가 (z.ai와 동급 3번째 provider) + 부수 버그 2건 수정**
+  - 조사: MiniMax 공식 Anthropic 호환 엔드포인트(`platform.minimax.io`) 확인. 1M 컨텍스트는 `MiniMax-M3[1m]`뿐 (M2/M2.1/M2.5는 전부 ~200K). `/anthropic` 엔드포인트가 컨텍스트 창을 200K로 잘못 보고하는 버그 확인([MiniMax-AI/MiniMax-M2.7#46](https://github.com/MiniMax-AI/MiniMax-M2.7/issues/46)) → `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`으로 클라이언트 강제
+  - 사용자와 논의 후 결정: 3슬롯 모두 `MiniMax-M3[1m]` 균일 매핑 (비용 최적화 혼합은 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`가 세션 전역 설정이라 다른 슬롯이 실제 컨텍스트 초과로 API 에러날 위험 있어 기각), 중국 리전(`api.minimaxi.com`) 미지원 (사용자의 Max 구독이 국제 플랫폼 확인됨)
+  - `bin/dcswitch`(bash) + `bin/dcswitch.ps1`(PS1) 양쪽에 동일하게 구현: `minimax` 명령, `set-key minimax`, `list-models minimax`, status 표시, MANAGED_KEYS에 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 추가
+  - **덤으로 발견/수정한 기존 버그 1**: z.ai 모드에 `ANTHROPIC_CUSTOM_MODEL_OPTION`이 빠져있던 걸(지난 턴 발견) 이번에 실제로 고침 (openrouter는 있었음) — 같은 클래스의 cycling-loop 위험 제거
+  - **덤으로 발견/수정한 기존 버그 2**: `cmd_status`의 jq 필터가 연산자 우선순위 문제로 z.ai/minimax 모드에서 크래시하던 것 발견 및 수정 (`.key | A or .key == B` → `(.key | A) or .key == B`)
+  - **덤으로 발견/수정한 기존 버그 3**: PowerShell `$Rest`가 인자 0개일 때 `$null`로 바인딩되어 `dcswitch zai`/`openrouter`를 인자 없이 실행하면 strict-mode 크래시하던 것 발견 및 수정 (스크립트 진입점에서 `@()`로 정규화)
+  - 검증: 실제 Windows 11 PC에서 bash(jq winget 설치) + PS1 양쪽 sandbox로 전 모드 순환(claude→zai→minimax→openrouter→minimax→claude) 실행 검증, 잔여 env 누출 없음 확인
+  - `tests/test_dcswitch.sh`에 신규 케이스 13개 추가 (minimax 7개, z.ai CUSTOM_MODEL_OPTION 회귀 1개, status 크래시 회귀 2개 등) — 53케이스 중 47 PASS, 나머지 6은 chmod 600 검증(Windows Git Bash/NTFS 환경 한계, 로직과 무관 — 사전에 존재하던 제약)
+  - README.md 전체 갱신 (모드 전환/기본값/별칭/키관리/동작원리/파일위치/알려진제약/테스트 섹션)
+  - 상세: `.learnings/LEARNINGS.md` LRN-20260823-001(jq 우선순위), LRN-20260823-002(PS null $Rest)
+
 ## 2026-08-18 (2)
 - **Claude Desktop 앱 미지원으로 확정 + README 수정 + PATH 영구 등록**
   - 사용자 결정: Desktop 앱 내장 Claude Code(에이전트 모드) 지원 시도는 중단. `settings.json`을 dcswitch가 정확히 써도 Desktop 앱이 provider-routing env를 자체 관리·override하는 것으로 확인되어 반영 안 됨(GitHub headroomlabs-ai/headroom#869 근거) — 앞으로 dcswitch는 **터미널에서 실행하는 `claude` CLI 전용**으로 문서화
