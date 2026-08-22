@@ -1,6 +1,6 @@
 # dcswitch
 
-Claude Code의 모델/엔드포인트를 한 명령으로 **Anthropic 기본(구독/API)** ↔ **OpenRouter** ↔ **z.ai (GLM)** 사이에서 전환하는 CLI. Linux / macOS / Windows 동일 UX. **터미널에서 실행하는 `claude` CLI 기준이며, Claude Desktop 앱에 내장된 Claude Code는 미지원입니다** (아래 [알려진 제약](#알려진-제약) 참고).
+Claude Code의 모델/엔드포인트를 한 명령으로 **Anthropic 기본(구독/API)** ↔ **OpenRouter** ↔ **z.ai (GLM)** ↔ **MiniMax (M3, 1M 컨텍스트)** 사이에서 전환하는 CLI. Linux / macOS / Windows 동일 UX. **터미널에서 실행하는 `claude` CLI 기준이며, Claude Desktop 앱에 내장된 Claude Code는 미지원입니다** (아래 [알려진 제약](#알려진-제약) 참고).
 
 ## 설치
 
@@ -50,6 +50,9 @@ dcswitch zai
 # OpenRouter (코딩 가성비 균형 기본값)
 dcswitch openrouter
 
+# MiniMax (M3[1m], 1M 컨텍스트 — 3슬롯 모두 동일 모델 권장)
+dcswitch minimax
+
 # 슬롯별 명시 매핑
 dcswitch openrouter --opus-model glm-5.1 --sonnet-model anthropic/claude-sonnet-4.6 --haiku-model glm-4.5-air
 dcswitch zai        --opus-model GLM-5.1 --sonnet-model GLM-5.1 --haiku-model GLM-5-Turbo
@@ -96,11 +99,14 @@ Haiku  model [z-ai/glm-4.5-air]:              ↵
 
 **z.ai의 서버 사이드 라우팅이 기본인 이유**: z.ai 공식 install 스크립트(`claude_code_zai_env.sh`)와 동일한 동작이며, 이렇게 두면 z.ai 측에서 새로운 GLM 모델을 출시할 때 클라이언트 변경 없이 자동으로 반영됩니다. 명시 매핑이 필요한 사용자는 슬롯별로 모델을 직접 입력하면 됩니다.
 
+**MiniMax는 3슬롯 모두 `MiniMax-M3[1m]`가 기본** (MiniMax 공식 권장). `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`도 함께 설정되는데, 이 값은 슬롯별이 아니라 세션 전체에 적용되는 **전역 설정**이라 3슬롯을 서로 다른 컨텍스트 크기의 모델로 섞으면(예: Opus만 M3[1m], Sonnet/Haiku는 ~200K짜리 M2.5) 실제 컨텍스트 한도를 넘어서까지 compact가 안 걸려 API 에러가 날 수 있습니다. 기본값을 그대로 쓰는 걸 권장합니다.
+
 ### 모델 별칭 / 모델 ID 목록
 
 ```bash
 dcswitch list-models openrouter
 dcswitch list-models zai
+dcswitch list-models minimax
 ```
 
 | OpenRouter alias | OpenRouter ID |
@@ -117,11 +123,14 @@ dcswitch list-models zai
 
 z.ai는 alias 없이 모델 ID 직접 입력: `GLM-5.1`, `GLM-5-Turbo`, `GLM-4.7`, `GLM-4.5-Air`, `GLM-4.6`.
 
+MiniMax는 별칭 `minimax` / `minimax-m3` / `m3` / `minimax-m3-1m` / `1m`이 전부 `MiniMax-M3[1m]`로 확장됩니다. 그 외 문자열은 그대로 전달(향후 MiniMax가 새 모델 ID를 내놔도 바로 사용 가능).
+
 ### 키 관리
 
 ```bash
 dcswitch set-key openrouter --key sk-or-...
 dcswitch set-key zai        --key <Z.AI key>
+dcswitch set-key minimax    --key <MiniMax key>
 dcswitch set-key            --key sk-or-...    # mode 생략 시 openrouter (호환)
 dcswitch set-key zai                           # 대화형 (입력 마스킹)
 ```
@@ -129,6 +138,7 @@ dcswitch set-key zai                           # 대화형 (입력 마스킹)
 키 저장 위치 (chmod 600 / Windows ACL 잠금):
 - `~/.config/dual-claude/openrouter.key`
 - `~/.config/dual-claude/zai.key`
+- `~/.config/dual-claude/minimax.key`
 
 ### 레거시 `--model` flag (deprecated)
 
@@ -142,16 +152,20 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 
 `~/.claude/settings.json`의 `env` 필드에 다음 키만 추가/제거합니다:
 
-| 키 | claude | openrouter | zai |
-|---|---|---|---|
-| `ANTHROPIC_BASE_URL` | (제거) | `https://openrouter.ai/api` | `https://api.z.ai/api/anthropic` |
-| `ANTHROPIC_AUTH_TOKEN` | (제거) | OpenRouter 키 | Z.AI 키 |
-| `ANTHROPIC_API_KEY` | (제거) | `""` | (제거) |
-| `ANTHROPIC_DEFAULT_OPUS_MODEL` | (제거) | 기본/명시값 | 명시 시만 |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL` | (제거) | 기본/명시값 | 명시 시만 |
-| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | (제거) | 기본/명시값 | 명시 시만 |
-| `API_TIMEOUT_MS` | (제거) | (제거) | `3000000` |
-| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | (제거) | (제거) | `1` |
+| 키 | claude | openrouter | zai | minimax |
+|---|---|---|---|---|
+| `ANTHROPIC_BASE_URL` | (제거) | `https://openrouter.ai/api` | `https://api.z.ai/api/anthropic` | `https://api.minimax.io/anthropic` |
+| `ANTHROPIC_AUTH_TOKEN` | (제거) | OpenRouter 키 | Z.AI 키 | MiniMax 키 |
+| `ANTHROPIC_API_KEY` | (제거) | `""` | (제거) | (제거) |
+| `ANTHROPIC_DEFAULT_OPUS_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
+| `ANTHROPIC_DEFAULT_SONNET_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
+| `ANTHROPIC_CUSTOM_MODEL_OPTION` | (제거) | Opus 값과 동일 | Opus 값과 동일(명시 시만) | Opus 값과 동일 |
+| `API_TIMEOUT_MS` | (제거) | (제거) | `3000000` | (제거) |
+| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | (제거) | (제거) | `1` | (제거) |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | (제거) | (제거) | (제거) | `1000000` |
+
+`ANTHROPIC_CUSTOM_MODEL_OPTION`은 Claude Code의 `/model` 피커가 비-Anthropic 모델 ID를 allowlist 검증으로 거부하는 것을 우회하는 용도입니다 (없으면 cycling-loop 재시도에 빠질 수 있음). `CLAUDE_CODE_AUTO_COMPACT_WINDOW`는 MiniMax의 `/anthropic` 엔드포인트가 M3의 실제 1M 컨텍스트를 200K로 잘못 보고하는 버그를 우회하기 위한 클라이언트 강제 설정입니다.
 
 전환 시 사용자가 갖고 있던 동일 키 값은 `state.json`에 stash됐다가 `dcswitch claude`로 복귀할 때 정확히 복원됩니다. **다른 키(`theme`, `effortLevel`, 사용자 직접 추가 env 등)는 절대 건드리지 않습니다.**
 
@@ -168,9 +182,10 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 | `bin/dcswitch` | bash 본체 (Linux/macOS) |
 | `bin/dcswitch.ps1` | PowerShell 본체 (Windows) |
 | `bin/dcswitch.cmd` | Windows cmd 래퍼 |
-| `tests/test_dcswitch.sh` | 테스트 (샌드박스 HOME, 24 케이스) |
+| `tests/test_dcswitch.sh` | 테스트 (샌드박스 HOME, 53 케이스) |
 | `~/.config/dual-claude/openrouter.key` | OpenRouter 키 (chmod 600) |
 | `~/.config/dual-claude/zai.key` | Z.AI 키 (chmod 600) |
+| `~/.config/dual-claude/minimax.key` | MiniMax 키 (chmod 600) |
 | `~/.config/dual-claude/state.json` | 현재 모드 + per-slot 모델 + stash |
 | `~/.claude/settings.json` | Claude Code 설정 (스크립트가 일부 키만 수정) |
 
@@ -183,6 +198,8 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 - 비-Anthropic 모델(GPT/Gemini/GLM)은 Tool use, Thinking 블록 호환성에 일부 제약이 있을 수 있습니다 ([OpenRouter 안내](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)).
 - `ANTHROPIC_BASE_URL`이 비-Anthropic 호스트로 지정되면 MCP Tool Search가 기본 비활성화됩니다.
 - z.ai 측이 새 GLM 모델을 추가해도 사용자가 명시 매핑을 했다면 자동 반영되지 않습니다. **z.ai 공식 권고**: 가능하면 슬롯을 비워 서버 사이드 라우팅에 맡기세요.
+- MiniMax는 `platform.minimax.io`(국제 플랫폼) 계정/키 전용입니다. `api.minimaxi.com`(중국 본토 전용, 별도 계정·결제 체계)은 지원하지 않습니다.
+- MiniMax의 `/anthropic` 엔드포인트가 M3의 컨텍스트 창을 200K로 잘못 보고하는 알려진 버그가 있어([MiniMax-AI/MiniMax-M2.7#46](https://github.com/MiniMax-AI/MiniMax-M2.7/issues/46)) `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`으로 우회합니다. 이 값은 세션 전역 설정이라, 3슬롯을 다른 컨텍스트 크기 모델로 섞으면 위험합니다 (위 "기본값" 섹션 참고).
 - **Claude Desktop 앱(내장 Claude Code / 에이전트 모드)은 미지원입니다.** Desktop 앱이 provider-routing env(`ANTHROPIC_BASE_URL` 등)를 구독 OAuth 보호 목적으로 자체 관리·override하는 것으로 확인되어, `settings.json`을 고쳐도 반영되지 않습니다. 터미널에서 실행하는 `claude` CLI에서만 정상 동작합니다.
 - Windows PowerShell 포팅은 실제 Windows 11 (PowerShell 5.1) 환경에서 zai/openrouter 전 경로(플래그 포함) 실행 검증 완료. 단, PowerShell에서는 반드시 `dcswitch.cmd`로 실행해야 합니다 (위 Windows 설치 섹션 참고).
 
@@ -191,7 +208,11 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 ```bash
 tests/test_dcswitch.sh
 # 임시 HOME으로 격리 실행 → 실제 ~/.claude는 영향 없음
-# 24 케이스 (claude/openrouter/zai 모드, 슬롯별 매핑, stash/restore, 레거시 호환)
+# 53 케이스 (claude/openrouter/zai/minimax 모드, 슬롯별 매핑, stash/restore, 레거시 호환,
+# ANTHROPIC_CUSTOM_MODEL_OPTION 회귀, status env-dump 회귀)
+# 참고: chmod 600 검증 케이스(set_key_saves 등 6개)는 Windows Git Bash/NTFS에서
+# POSIX 권한 비트가 실제로 반영되지 않아 실패합니다 (환경 한계, 로직 버그 아님).
+# Linux/macOS에서는 정상 통과합니다.
 ```
 
 Windows PowerShell 포팅의 매뉴얼 검증:

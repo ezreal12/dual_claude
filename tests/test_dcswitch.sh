@@ -526,6 +526,130 @@ test_or_deepseek_full_cycle() {
     "$HOME/.claude/settings.json" >/dev/null
 }
 
+# === z.ai: ANTHROPIC_CUSTOM_MODEL_OPTION fix (was missing; openrouter had it, zai didn't) ===
+
+test_zai_custom_model_option_set() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_CUSTOM_MODEL_OPTION == "GLM-5.1"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+# === status: regression for jq operator-precedence bug in the env-dump filter ===
+# `select(.key | startswith("ANTHROPIC_") or .key == "X")` used to crash with
+# "Cannot index string with string" for any non-ANTHROPIC_* key (API_TIMEOUT_MS,
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, CLAUDE_CODE_AUTO_COMPACT_WINDOW),
+# because `|` binds looser than `or`, so `.key == "X"` ran with the boolean/string
+# result of the first clause as its input, not the original {key,value} object.
+# Prior tests never caught this because they only grepped the mode/model lines
+# that print *before* the crash, never the trailing JSON dump itself.
+
+test_status_env_dump_no_crash_zai() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  local out rc=0
+  out=$("$BIN" status 2>&1) || rc=$?
+  [[ $rc -eq 0 ]] || return 1
+  grep -q '"API_TIMEOUT_MS"' <<<"$out" && \
+    grep -q '"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"' <<<"$out"
+}
+
+test_status_env_dump_no_crash_minimax() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" set-key minimax --key mm-test-abc123 < /dev/null >/dev/null 2>&1
+  "$BIN" minimax < /dev/null >/dev/null 2>&1
+  local out rc=0
+  out=$("$BIN" status 2>&1) || rc=$?
+  [[ $rc -eq 0 ]] || return 1
+  grep -q '"CLAUDE_CODE_AUTO_COMPACT_WINDOW"' <<<"$out"
+}
+
+# === MiniMax mode ===
+
+test_minimax_set_key_saves() {
+  "$BIN" set-key minimax --key mm-test-xyz789 >/dev/null
+  [[ -f "$HOME/.config/dual-claude/minimax.key" ]] && \
+    [[ "$(cat "$HOME/.config/dual-claude/minimax.key")" == "mm-test-xyz789" ]] && \
+    [[ "$(stat -c %a "$HOME/.config/dual-claude/minimax.key")" == "600" ]]
+}
+
+test_minimax_defaults_applied() {
+  # Non-interactive dcswitch minimax must default all 3 slots to MiniMax-M3[1m]
+  # plus the base URL, CUSTOM_MODEL_OPTION bypass, and the 1M auto-compact window.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" minimax --key mm-test-xyz789 < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_BASE_URL == "https://api.minimax.io/anthropic"
+         and .env.ANTHROPIC_AUTH_TOKEN == "mm-test-xyz789"
+         and .env.ANTHROPIC_DEFAULT_OPUS_MODEL == "MiniMax-M3[1m]"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "MiniMax-M3[1m]"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "MiniMax-M3[1m]"
+         and .env.ANTHROPIC_CUSTOM_MODEL_OPTION == "MiniMax-M3[1m]"
+         and .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW == "1000000"
+         and (.env.ANTHROPIC_API_KEY // null) == null' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_minimax_alias_resolution() {
+  # minimax/m3/minimax-m3-1m/1m must all expand to the literal MiniMax-M3[1m] ID
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" minimax --opus-model m3 --sonnet-model minimax-m3-1m --haiku-model 1m \
+    < /dev/null >/dev/null 2>&1
+  jq -e '.env.ANTHROPIC_DEFAULT_OPUS_MODEL == "MiniMax-M3[1m]"
+         and .env.ANTHROPIC_DEFAULT_SONNET_MODEL == "MiniMax-M3[1m]"
+         and .env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "MiniMax-M3[1m]"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_minimax_status() {
+  local out
+  out=$("$BIN" status 2>&1)
+  grep -q "mode         : minimax" <<<"$out" && \
+    grep -q "opus model   : MiniMax-M3\[1m\]" <<<"$out"
+}
+
+test_claude_restores_minimax() {
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" minimax --key mm-test-xyz789 < /dev/null >/dev/null 2>&1
+  "$BIN" claude >/dev/null
+  jq -e '(.env.ANTHROPIC_BASE_URL // null) == null
+         and (.env.ANTHROPIC_AUTH_TOKEN // null) == null
+         and (.env.ANTHROPIC_DEFAULT_OPUS_MODEL // null) == null
+         and (.env.ANTHROPIC_CUSTOM_MODEL_OPTION // null) == null
+         and (.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // null) == null
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_minimax_stash_restore_preexisting() {
+  # User had ANTHROPIC_API_KEY="user-anthropic-key" in settings.json.
+  # Switching to minimax must not lose it; switching back to claude restores it.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  jq '.env = (.env // {}) | .env.ANTHROPIC_API_KEY = "user-anthropic-key"' \
+    "$HOME/.claude/settings.json" > "$HOME/.claude/settings.json.tmp" \
+    && mv "$HOME/.claude/settings.json.tmp" "$HOME/.claude/settings.json"
+
+  "$BIN" minimax --key mm-test-xyz789 < /dev/null >/dev/null 2>&1
+  jq -e '(.env.ANTHROPIC_API_KEY // null) == null' "$HOME/.claude/settings.json" >/dev/null || return 1
+
+  "$BIN" claude >/dev/null
+  jq -e '.env.ANTHROPIC_API_KEY == "user-anthropic-key"' "$HOME/.claude/settings.json" >/dev/null
+}
+
+test_minimax_to_zai_chain_no_leak() {
+  # minimax -> zai must scrub CLAUDE_CODE_AUTO_COMPACT_WINDOW so it doesn't
+  # leak into zai mode or get "restored" on a later claude.
+  "$BIN" claude < /dev/null >/dev/null 2>&1 || true
+  "$BIN" minimax --key mm-test-xyz789 < /dev/null >/dev/null 2>&1
+  "$BIN" zai --key zai-test-abc123 --opus-model GLM-5.1 < /dev/null >/dev/null 2>&1
+  jq -e '(.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // null) == null' \
+    "$HOME/.claude/settings.json" >/dev/null || return 1
+
+  "$BIN" claude >/dev/null
+  jq -e '(.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // null) == null
+         and .env.MY_OWN_VAR == "preserve-me"' \
+    "$HOME/.claude/settings.json" >/dev/null
+}
+
 # === Run ===
 
 main() {
@@ -583,6 +707,22 @@ main() {
   run_test "or_alias_deepseek_flash"           test_or_alias_deepseek_flash
   run_test "or_custom_model_option_set"        test_or_custom_model_option_set
   run_test "or_deepseek_full_cycle"            test_or_deepseek_full_cycle
+
+  # z.ai: ANTHROPIC_CUSTOM_MODEL_OPTION fix
+  run_test "zai_custom_model_option_set"       test_zai_custom_model_option_set
+
+  # status: jq operator-precedence crash regression
+  run_test "status_env_dump_no_crash_zai"      test_status_env_dump_no_crash_zai
+  run_test "status_env_dump_no_crash_minimax"  test_status_env_dump_no_crash_minimax
+
+  # MiniMax mode
+  run_test "minimax_set_key_saves"             test_minimax_set_key_saves
+  run_test "minimax_defaults_applied"          test_minimax_defaults_applied
+  run_test "minimax_alias_resolution"          test_minimax_alias_resolution
+  run_test "minimax_status"                    test_minimax_status
+  run_test "claude_restores_minimax"           test_claude_restores_minimax
+  run_test "minimax_stash_restore_preexisting" test_minimax_stash_restore_preexisting
+  run_test "minimax_to_zai_chain_no_leak"      test_minimax_to_zai_chain_no_leak
 
   echo
   echo "Total: $((PASS+FAIL))   Pass: $PASS   Fail: $FAIL"

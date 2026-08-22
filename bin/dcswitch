@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # dcswitch — switch Claude Code between Anthropic default (subscription/API key),
-# OpenRouter, and z.ai (GLM models).
+# OpenRouter, z.ai (GLM models), and MiniMax (M3[1m], 1M context).
 #
 # State files:
 #   ~/.config/dual-claude/state.json     current mode + per-slot models + stashed prior env values
 #   ~/.config/dual-claude/openrouter.key OpenRouter API key (chmod 600)
 #   ~/.config/dual-claude/zai.key        Z.AI API key (chmod 600)
+#   ~/.config/dual-claude/minimax.key    MiniMax API key (chmod 600)
 #
 # Touched file (only this one):
 #   ~/.claude/settings.json   we add/remove a small set of `env` keys and stash any prior values.
@@ -21,11 +22,14 @@ DC_DIR="${HOME}/.config/dual-claude"
 DC_STATE="${DC_DIR}/state.json"
 DC_OR_KEYFILE="${DC_DIR}/openrouter.key"
 DC_ZAI_KEYFILE="${DC_DIR}/zai.key"
+DC_MM_KEYFILE="${DC_DIR}/minimax.key"
 CC_SETTINGS="${HOME}/.claude/settings.json"
 
 OR_BASE_URL="https://openrouter.ai/api"
 ZAI_BASE_URL="https://api.z.ai/api/anthropic"
 ZAI_API_TIMEOUT_MS="3000000"
+MM_BASE_URL="https://api.minimax.io/anthropic"
+MM_AUTO_COMPACT_WINDOW="1000000"
 
 # Per-slot defaults for OpenRouter (used when user passes no --*-model and is non-interactive,
 # or hits Enter on the interactive prompt).
@@ -39,6 +43,14 @@ ZAI_DEFAULT_OPUS="glm-5.1"
 ZAI_DEFAULT_SONNET="glm-5-turbo"
 ZAI_DEFAULT_HAIKU="glm-4.5-air"
 
+# Per-slot defaults for MiniMax. MiniMax's official guidance keeps all 3 slots on the
+# same M3[1m] model — CLAUDE_CODE_AUTO_COMPACT_WINDOW is a single global setting, not
+# per-slot, so mixing a 1M model with a ~200K model risks a real context-overflow error
+# instead of a graceful compact. Keep uniform unless you know what you're doing.
+MM_DEFAULT_OPUS="MiniMax-M3[1m]"
+MM_DEFAULT_SONNET="MiniMax-M3[1m]"
+MM_DEFAULT_HAIKU="MiniMax-M3[1m]"
+
 # Keys we manage in settings.json. Stashed on switch-in, restored on switch-out.
 MANAGED_KEYS=(
   ANTHROPIC_BASE_URL
@@ -50,6 +62,7 @@ MANAGED_KEYS=(
   ANTHROPIC_CUSTOM_MODEL_OPTION
   API_TIMEOUT_MS
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW
 )
 
 resolve_model() {
@@ -72,13 +85,23 @@ resolve_model() {
   esac
 }
 
+# resolve_minimax_model: expand a few convenience aliases to MiniMax's literal API
+# model ID; anything else (including future MiniMax model IDs we don't know about
+# yet) passes through unchanged, same as z.ai's direct-ID convention.
+resolve_minimax_model() {
+  case "$1" in
+    minimax|minimax-m3|m3|minimax-m3-1m|1m) echo "MiniMax-M3[1m]" ;;
+    *)                                      echo "$1" ;;
+  esac
+}
+
 is_interactive() {
   [[ -t 0 ]] || [[ "${DCSWITCH_FORCE_INTERACTIVE:-}" == "1" ]]
 }
 
 usage() {
 cat <<EOF
-dcswitch — switch Claude Code between default (Anthropic), OpenRouter, and z.ai
+dcswitch — switch Claude Code between default (Anthropic), OpenRouter, z.ai, and MiniMax
 
 Commands:
   dcswitch claude
@@ -96,14 +119,21 @@ Commands:
       (z.ai picks a GLM model; ANTHROPIC_DEFAULT_*_MODEL is unset).
       This matches the behavior of z.ai's official install script.
 
+  dcswitch minimax    [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+      Switch to MiniMax. Empty/omitted slots default to MiniMax-M3[1m] (1M context)
+      on all 3 slots. Also sets CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 so Claude
+      Code actually uses the 1M budget instead of MiniMax's endpoint-reported 200K.
+      Keep all 3 slots on a [1m] model — this setting is global, not per-slot, so
+      mixing in a ~200K model risks a real context-overflow error mid-session.
+
   dcswitch status
       Show current mode + per-slot models + key presence.
 
-  dcswitch set-key [openrouter|zai] [--key K]
+  dcswitch set-key [openrouter|zai|minimax] [--key K]
       Save/update an API key. Default target: openrouter.
 
-  dcswitch list-models [openrouter|zai]
-      Show model aliases (openrouter) or recommended IDs (zai).
+  dcswitch list-models [openrouter|zai|minimax]
+      Show model aliases (openrouter) or recommended IDs (zai, minimax).
 
 Notes:
   - Switching does not touch ~/.claude/.credentials.json. Subscription/API login
@@ -132,6 +162,7 @@ EOF
 
 read_or_key()  { [[ -f "$DC_OR_KEYFILE"  ]] && cat "$DC_OR_KEYFILE"  || return 1; }
 read_zai_key() { [[ -f "$DC_ZAI_KEYFILE" ]] && cat "$DC_ZAI_KEYFILE" || return 1; }
+read_mm_key()  { [[ -f "$DC_MM_KEYFILE"  ]] && cat "$DC_MM_KEYFILE"  || return 1; }
 
 save_or_key() {
   local key="$1"
@@ -148,6 +179,13 @@ save_zai_key() {
   [[ -z "$key" ]] && { echo "ERROR: empty API key" >&2; return 1; }
   printf '%s' "$key" > "$DC_ZAI_KEYFILE"
   chmod 600 "$DC_ZAI_KEYFILE"
+}
+
+save_mm_key() {
+  local key="$1"
+  [[ -z "$key" ]] && { echo "ERROR: empty API key" >&2; return 1; }
+  printf '%s' "$key" > "$DC_MM_KEYFILE"
+  chmod 600 "$DC_MM_KEYFILE"
 }
 
 # --- settings.json manipulation ---
@@ -244,6 +282,37 @@ apply_zai_env() {
       del_env_key "$k"
     fi
   done
+
+  # Same fix as OpenRouter (LRN-20260618-001): without this, Claude Code's /model
+  # picker validates non-Anthropic model IDs against its allowlist and rejects
+  # them, causing a cycling-loop retry. Only set it if an explicit opus model was
+  # given — an empty opus slot means server-side routing, nothing to bypass for.
+  if [[ -n "$opus" ]]; then
+    set_env_key "ANTHROPIC_CUSTOM_MODEL_OPTION" "$opus"
+  else
+    del_env_key "ANTHROPIC_CUSTOM_MODEL_OPTION"
+  fi
+}
+
+# MiniMax: always explicit on all 3 slots (official guidance — CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# is global, not per-slot, so leaving MiniMax's own server-side default in place isn't safe here
+# the way z.ai's server-side routing is).
+apply_minimax_env() {
+  local key="$1" opus="$2" sonnet="$3" haiku="$4"
+  jq --arg key "$key" --arg url "$MM_BASE_URL" --arg opus "$opus" --arg sonnet "$sonnet" \
+     --arg haiku "$haiku" --arg window "$MM_AUTO_COMPACT_WINDOW" '
+    .env = (.env // {}) |
+    .env.ANTHROPIC_BASE_URL = $url |
+    .env.ANTHROPIC_AUTH_TOKEN = $key |
+    .env.ANTHROPIC_DEFAULT_OPUS_MODEL = $opus |
+    .env.ANTHROPIC_DEFAULT_SONNET_MODEL = $sonnet |
+    .env.ANTHROPIC_DEFAULT_HAIKU_MODEL = $haiku |
+    .env.ANTHROPIC_CUSTOM_MODEL_OPTION = $opus |
+    .env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = $window
+  ' "$CC_SETTINGS" > "$CC_SETTINGS.tmp" && mv "$CC_SETTINGS.tmp" "$CC_SETTINGS"
+
+  # ANTHROPIC_API_KEY would otherwise leak from a previous mode; clear it explicitly.
+  del_env_key "ANTHROPIC_API_KEY"
 }
 
 # --- Interactive prompt helpers ---
@@ -471,6 +540,82 @@ Restart Claude Code (start a new session) for env vars to apply.
 EOF
 }
 
+cmd_minimax() {
+  local opus="" sonnet="" haiku="" key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --opus-model)   opus="$2";   shift 2 ;;
+      --sonnet-model) sonnet="$2"; shift 2 ;;
+      --haiku-model)  haiku="$2";  shift 2 ;;
+      --key)          key="$2";    shift 2 ;;
+      -h|--help)      usage; return 0 ;;
+      *) echo "ERROR: unknown arg $1" >&2; return 2 ;;
+    esac
+  done
+
+  ensure_dirs
+
+  if [[ -n "$key" ]]; then
+    save_mm_key "$key"
+    echo "Saved MiniMax API key to $DC_MM_KEYFILE"
+  fi
+
+  local saved_key
+  if ! saved_key=$(read_mm_key); then
+    if [[ ! -t 0 ]]; then
+      echo "ERROR: no MiniMax key saved. Pass --key or run 'dcswitch set-key minimax'." >&2
+      return 3
+    fi
+    printf "Enter MiniMax API key: " >&2
+    read -rs saved_key; echo >&2
+    save_mm_key "$saved_key"
+  fi
+
+  # Interactive: prompt for any slot not given on the CLI; Enter = MiniMax-M3[1m]
+  if [[ -t 0 ]] && [[ -z "$opus" || -z "$sonnet" || -z "$haiku" ]]; then
+    [[ -z "$opus"   ]] && opus=$(prompt_slot   "Opus"   "$MM_DEFAULT_OPUS"   "$MM_DEFAULT_OPUS")
+    [[ -z "$sonnet" ]] && sonnet=$(prompt_slot "Sonnet" "$MM_DEFAULT_SONNET" "$MM_DEFAULT_SONNET")
+    [[ -z "$haiku"  ]] && haiku=$(prompt_slot  "Haiku"  "$MM_DEFAULT_HAIKU"  "$MM_DEFAULT_HAIKU")
+  fi
+  # Non-interactive fallback: MiniMax defaults for unset slots
+  : "${opus:=$MM_DEFAULT_OPUS}"
+  : "${sonnet:=$MM_DEFAULT_SONNET}"
+  : "${haiku:=$MM_DEFAULT_HAIKU}"
+
+  # Expand convenience aliases (minimax/m3/minimax-m3-1m/1m); literal IDs pass through.
+  opus=$(resolve_minimax_model "$opus")
+  sonnet=$(resolve_minimax_model "$sonnet")
+  haiku=$(resolve_minimax_model "$haiku")
+
+  local current_mode
+  current_mode=$(jq -r '.mode' "$DC_STATE")
+  if [[ "$current_mode" == "claude" ]]; then
+    stash_managed_env
+  elif [[ "$current_mode" != "minimax" ]]; then
+    for k in "${MANAGED_KEYS[@]}"; do del_env_key "$k"; done
+  fi
+
+  apply_minimax_env "$saved_key" "$opus" "$sonnet" "$haiku"
+
+  jq --arg o "$opus" --arg s "$sonnet" --arg h "$haiku" --arg ts "$(date -Iseconds)" '
+    .mode = "minimax" |
+    .opus_model = $o | .sonnet_model = $s | .haiku_model = $h |
+    .switched_at = $ts
+  ' "$DC_STATE" > "$DC_STATE.tmp" && mv "$DC_STATE.tmp" "$DC_STATE"
+
+  cat <<EOF
+Switched to: MiniMax
+  Opus   = $opus
+  Sonnet = $sonnet
+  Haiku  = $haiku
+  base url             : $MM_BASE_URL
+  auto-compact window  : $MM_AUTO_COMPACT_WINDOW tokens
+  settings             : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+EOF
+}
+
 cmd_claude() {
   ensure_dirs
   local current_mode
@@ -497,7 +642,7 @@ EOF
 
 cmd_status() {
   ensure_dirs
-  local mode opus sonnet haiku switched_at or_key zai_key
+  local mode opus sonnet haiku switched_at or_key zai_key mm_key
   mode=$(jq -r '.mode' "$DC_STATE")
   opus=$(jq -r '.opus_model // ""' "$DC_STATE")
   sonnet=$(jq -r '.sonnet_model // ""' "$DC_STATE")
@@ -505,6 +650,7 @@ cmd_status() {
   switched_at=$(jq -r '.switched_at // "-"' "$DC_STATE")
   or_key=$( [[ -f "$DC_OR_KEYFILE" ]] && echo "yes" || echo "no" )
   zai_key=$( [[ -f "$DC_ZAI_KEYFILE" ]] && echo "yes" || echo "no" )
+  mm_key=$( [[ -f "$DC_MM_KEYFILE" ]] && echo "yes" || echo "no" )
 
   cat <<EOF
 mode         : $mode
@@ -514,12 +660,13 @@ haiku model  : $(fmt_slot "$haiku")
 switched_at  : $switched_at
 or  key      : $or_key  ($DC_OR_KEYFILE)
 zai key      : $zai_key  ($DC_ZAI_KEYFILE)
+minimax key  : $mm_key  ($DC_MM_KEYFILE)
 settings     : $CC_SETTINGS
 EOF
 
-  if [[ "$mode" == "openrouter" || "$mode" == "zai" ]]; then
+  if [[ "$mode" == "openrouter" || "$mode" == "zai" || "$mode" == "minimax" ]]; then
     echo "current env in settings.json:"
-    jq '.env | with_entries(select(.key | startswith("ANTHROPIC_") or .key == "API_TIMEOUT_MS" or .key == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))' "$CC_SETTINGS" 2>/dev/null \
+    jq '.env | with_entries(select((.key | startswith("ANTHROPIC_")) or .key == "API_TIMEOUT_MS" or .key == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" or .key == "CLAUDE_CODE_AUTO_COMPACT_WINDOW"))' "$CC_SETTINGS" 2>/dev/null \
       | sed -e 's/"sk-or-[^"]*"/"sk-or-***REDACTED***"/' \
             -e 's/"\(ANTHROPIC_AUTH_TOKEN\)": "[^"]*"/"\1": "***REDACTED***"/'
   fi
@@ -561,8 +708,19 @@ cmd_set_key() {
       save_zai_key "$key"
       echo "Saved Z.AI API key to $DC_ZAI_KEYFILE"
       ;;
+    minimax)
+      if [[ -z "$key" ]]; then
+        if [[ ! -t 0 ]]; then
+          echo "ERROR: --key required in non-interactive mode" >&2; return 3
+        fi
+        printf "Enter MiniMax API key: " >&2
+        read -rs key; echo >&2
+      fi
+      save_mm_key "$key"
+      echo "Saved MiniMax API key to $DC_MM_KEYFILE"
+      ;;
     *)
-      echo "ERROR: unknown target '$target' (use openrouter|zai)" >&2; return 2 ;;
+      echo "ERROR: unknown target '$target' (use openrouter|zai|minimax)" >&2; return 2 ;;
   esac
 
   # If currently in the corresponding mode, re-apply with new key
@@ -582,6 +740,13 @@ cmd_set_key() {
     h=$(jq -r '.haiku_model // ""'  "$DC_STATE")
     apply_zai_env "$key" "$o" "$s" "$h"
     echo "Re-applied to settings.json (currently in zai mode)."
+  elif [[ "$current_mode" == "minimax" && "$target" == "minimax" ]]; then
+    local o s h
+    o=$(jq -r '.opus_model // ""'   "$DC_STATE")
+    s=$(jq -r '.sonnet_model // ""' "$DC_STATE")
+    h=$(jq -r '.haiku_model // ""'  "$DC_STATE")
+    apply_minimax_env "$key" "$o" "$s" "$h"
+    echo "Re-applied to settings.json (currently in minimax mode)."
   fi
 }
 
@@ -630,7 +795,24 @@ Default behavior: leave the slot empty -> server-side routing
 This matches the behavior of z.ai's official install script.
 EOF
       ;;
-    *) echo "ERROR: unknown target '$target' (use openrouter|zai)" >&2; return 2 ;;
+    minimax)
+cat <<EOF
+MiniMax models (pass the ID directly; aliases below expand to it):
+  MiniMax-M3[1m]    1M context, agentic coding + extended thinking (only 1M model)
+
+Aliases: minimax, minimax-m3, m3, minimax-m3-1m, 1m -> MiniMax-M3[1m]
+
+Default: all 3 slots (Opus/Sonnet/Haiku) = MiniMax-M3[1m].
+Keep it that way. CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 is set globally
+(not per-slot) whenever minimax mode is active — mixing in a ~200K model
+(e.g. MiniMax-M2.5) on another slot risks a real context-overflow error
+instead of a graceful compact.
+
+Base URL: $MM_BASE_URL (international platform.minimax.io account/keys only;
+api.minimaxi.com is a separate China-only platform, not supported here).
+EOF
+      ;;
+    *) echo "ERROR: unknown target '$target' (use openrouter|zai|minimax)" >&2; return 2 ;;
   esac
 }
 
@@ -640,6 +822,7 @@ main() {
   case "$cmd" in
     openrouter)   cmd_openrouter "$@" ;;
     zai)          cmd_zai "$@" ;;
+    minimax)      cmd_minimax "$@" ;;
     claude)       cmd_claude "$@" ;;
     status)       cmd_status "$@" ;;
     set-key)      cmd_set_key "$@" ;;

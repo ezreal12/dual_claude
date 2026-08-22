@@ -1,4 +1,5 @@
-# dcswitch — Windows port of bin/dcswitch (bash). Manages env keys in
+# dcswitch — switch Claude Code between default (Anthropic), OpenRouter, z.ai, and MiniMax.
+# Windows port of bin/dcswitch (bash). Manages env keys in
 # %USERPROFILE%\.claude\settings.json with stash/restore. .credentials.json
 # is NEVER touched. Storage: %USERPROFILE%\.config\dual-claude\.
 
@@ -11,15 +12,23 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# ValueFromRemainingArguments binds $Rest to $null (not @()) when zero extra
+# tokens are given (e.g. bare `dcswitch zai`). $null.Count throws under strict
+# mode, so normalize once here rather than in every function that reads it.
+if ($null -eq $Rest) { $Rest = @() }
+
 $DC_DIR         = Join-Path $env:USERPROFILE '.config\dual-claude'
 $DC_STATE       = Join-Path $DC_DIR 'state.json'
 $DC_OR_KEYFILE  = Join-Path $DC_DIR 'openrouter.key'
 $DC_ZAI_KEYFILE = Join-Path $DC_DIR 'zai.key'
+$DC_MM_KEYFILE  = Join-Path $DC_DIR 'minimax.key'
 $CC_SETTINGS    = Join-Path $env:USERPROFILE '.claude\settings.json'
 
 $OR_BASE_URL          = 'https://openrouter.ai/api'
 $ZAI_BASE_URL         = 'https://api.z.ai/api/anthropic'
 $ZAI_API_TIMEOUT_MS   = '3000000'
+$MM_BASE_URL          = 'https://api.minimax.io/anthropic'
+$MM_AUTO_COMPACT_WINDOW = '1000000'
 
 $OR_DEFAULT_OPUS   = 'z-ai/glm-5.1'
 $OR_DEFAULT_SONNET = 'anthropic/claude-sonnet-4.6'
@@ -31,6 +40,14 @@ $ZAI_DEFAULT_OPUS   = 'glm-5.1'
 $ZAI_DEFAULT_SONNET = 'glm-5-turbo'
 $ZAI_DEFAULT_HAIKU  = 'glm-4.5-air'
 
+# Per-slot defaults for MiniMax. MiniMax's official guidance keeps all 3 slots on the
+# same M3[1m] model — CLAUDE_CODE_AUTO_COMPACT_WINDOW is a single global setting, not
+# per-slot, so mixing a 1M model with a ~200K model risks a real context-overflow error
+# instead of a graceful compact. Keep uniform unless you know what you're doing.
+$MM_DEFAULT_OPUS   = 'MiniMax-M3[1m]'
+$MM_DEFAULT_SONNET = 'MiniMax-M3[1m]'
+$MM_DEFAULT_HAIKU  = 'MiniMax-M3[1m]'
+
 $MANAGED_KEYS = @(
   'ANTHROPIC_BASE_URL'
   'ANTHROPIC_AUTH_TOKEN'
@@ -41,6 +58,7 @@ $MANAGED_KEYS = @(
   'ANTHROPIC_CUSTOM_MODEL_OPTION'
   'API_TIMEOUT_MS'
   'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
+  'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 )
 
 function Test-Interactive {
@@ -65,6 +83,17 @@ function Resolve-Model {
     '^(haiku|haiku-4\.5)$'                          { 'anthropic/claude-haiku-4.5'; return }
     '/'                                             { $Alias; return }
     default                                         { throw "unknown model alias '$Alias'" }
+  }
+}
+
+function Resolve-MinimaxModel {
+  # Expand a few convenience aliases to MiniMax's literal API model ID; anything
+  # else (including future MiniMax model IDs we don't know about yet) passes
+  # through unchanged, same as z.ai's direct-ID convention.
+  param([string] $Alias)
+  switch -Regex ($Alias) {
+    '^(minimax|minimax-m3|m3|minimax-m3-1m|1m)$' { 'MiniMax-M3[1m]'; return }
+    default                                      { $Alias; return }
   }
 }
 
@@ -220,6 +249,34 @@ function Apply-ZaiEnv {
       Set-EnvKey -Settings $settings -Key $p.Key -Value $p.Value
     }
   }
+
+  # Same fix as OpenRouter (LRN-20260618-001): without this, Claude Code's /model
+  # picker validates non-Anthropic model IDs against its allowlist and rejects
+  # them, causing a cycling-loop retry. Only set it if an explicit opus model was
+  # given — an empty opus slot means server-side routing, nothing to bypass for.
+  if (-not [string]::IsNullOrEmpty($Opus)) {
+    Set-EnvKey -Settings $settings -Key 'ANTHROPIC_CUSTOM_MODEL_OPTION' -Value $Opus
+  } else {
+    Remove-EnvKey -Settings $settings -Key 'ANTHROPIC_CUSTOM_MODEL_OPTION'
+  }
+
+  Save-SettingsObject -Settings $settings
+}
+
+# MiniMax: always explicit on all 3 slots (official guidance — CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# is global, not per-slot, so leaving MiniMax's own server-side default in place isn't safe here
+# the way z.ai's server-side routing is).
+function Apply-MinimaxEnv {
+  param([string] $Key, [string] $Opus, [string] $Sonnet, [string] $Haiku)
+  $settings = Get-SettingsObject
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_BASE_URL'               -Value $MM_BASE_URL
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_AUTH_TOKEN'             -Value $Key
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_OPUS_MODEL'     -Value $Opus
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_SONNET_MODEL'   -Value $Sonnet
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_DEFAULT_HAIKU_MODEL'    -Value $Haiku
+  Set-EnvKey -Settings $settings -Key 'ANTHROPIC_CUSTOM_MODEL_OPTION'    -Value $Opus
+  Set-EnvKey -Settings $settings -Key 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'  -Value $MM_AUTO_COMPACT_WINDOW
+  Remove-EnvKey -Settings $settings -Key 'ANTHROPIC_API_KEY'
   Save-SettingsObject -Settings $settings
 }
 
@@ -240,6 +297,13 @@ function Save-ZaiKey {
   Lock-FilePermissions -Path $DC_ZAI_KEYFILE
 }
 
+function Save-MmKey {
+  param([string] $Key)
+  if ([string]::IsNullOrEmpty($Key)) { throw 'empty API key' }
+  Set-Content -Path $DC_MM_KEYFILE -Value $Key -NoNewline -Encoding UTF8
+  Lock-FilePermissions -Path $DC_MM_KEYFILE
+}
+
 function Lock-FilePermissions {
   # Best-effort: restrict to current user only. icacls failures are non-fatal
   # since on misconfigured systems the user may already have appropriate ACLs.
@@ -253,6 +317,7 @@ function Lock-FilePermissions {
 
 function Read-OrKey  { if (Test-Path $DC_OR_KEYFILE)  { Get-Content -Raw -Path $DC_OR_KEYFILE  } else { $null } }
 function Read-ZaiKey { if (Test-Path $DC_ZAI_KEYFILE) { Get-Content -Raw -Path $DC_ZAI_KEYFILE } else { $null } }
+function Read-MmKey  { if (Test-Path $DC_MM_KEYFILE)  { Get-Content -Raw -Path $DC_MM_KEYFILE  } else { $null } }
 
 function Read-SecretInput {
   param([string] $Prompt)
@@ -444,6 +509,73 @@ Restart Claude Code (start a new session) for env vars to apply.
 "@
 }
 
+function Invoke-Minimax {
+  param([string[]] $ArgList)
+  Initialize-Dirs
+  $a = Parse-ModeArgs -ArgList $ArgList
+  if ($a.LegacyModel) { throw "--model is not supported in 'minimax' mode; use per-slot flags." }
+
+  if ($a.Key) {
+    Save-MmKey -Key $a.Key
+    Write-Output "Saved MiniMax API key to $DC_MM_KEYFILE"
+  }
+
+  $savedKey = Read-MmKey
+  if (-not $savedKey) {
+    if (-not (Test-Interactive)) {
+      throw "no MiniMax key saved. Pass --key or run 'dcswitch set-key minimax'."
+    }
+    $savedKey = Read-SecretInput -Prompt 'Enter MiniMax API key'
+    Save-MmKey -Key $savedKey
+  }
+
+  # Interactive: prompt for any slot not given on the CLI; Enter = MiniMax-M3[1m]
+  if ((Test-Interactive) -and (-not $a.Opus -or -not $a.Sonnet -or -not $a.Haiku)) {
+    if (-not $a.Opus)   { $a.Opus   = Read-SlotModel 'Opus'   $MM_DEFAULT_OPUS   $MM_DEFAULT_OPUS }
+    if (-not $a.Sonnet) { $a.Sonnet = Read-SlotModel 'Sonnet' $MM_DEFAULT_SONNET $MM_DEFAULT_SONNET }
+    if (-not $a.Haiku)  { $a.Haiku  = Read-SlotModel 'Haiku'  $MM_DEFAULT_HAIKU  $MM_DEFAULT_HAIKU }
+  }
+  # Non-interactive fallback: MiniMax defaults for unset slots
+  if (-not $a.Opus)   { $a.Opus   = $MM_DEFAULT_OPUS }
+  if (-not $a.Sonnet) { $a.Sonnet = $MM_DEFAULT_SONNET }
+  if (-not $a.Haiku)  { $a.Haiku  = $MM_DEFAULT_HAIKU }
+
+  # Expand convenience aliases (minimax/m3/minimax-m3-1m/1m); literal IDs pass through.
+  $a.Opus   = Resolve-MinimaxModel -Alias $a.Opus
+  $a.Sonnet = Resolve-MinimaxModel -Alias $a.Sonnet
+  $a.Haiku  = Resolve-MinimaxModel -Alias $a.Haiku
+
+  $state = Get-StateObject
+  if ($state.mode -eq 'claude') {
+    Stash-ManagedEnv
+  } elseif ($state.mode -ne 'minimax') {
+    $settings = Get-SettingsObject
+    foreach ($k in $MANAGED_KEYS) { Remove-EnvKey -Settings $settings -Key $k }
+    Save-SettingsObject -Settings $settings
+  }
+  Apply-MinimaxEnv -Key $savedKey -Opus $a.Opus -Sonnet $a.Sonnet -Haiku $a.Haiku
+
+  $state = Get-StateObject
+  $state.mode         = 'minimax'
+  $state.opus_model   = $a.Opus
+  $state.sonnet_model = $a.Sonnet
+  $state.haiku_model  = $a.Haiku
+  $state.switched_at  = (Get-Date).ToString('o')
+  Save-StateObject -State $state
+
+  @"
+Switched to: MiniMax
+  Opus   = $($a.Opus)
+  Sonnet = $($a.Sonnet)
+  Haiku  = $($a.Haiku)
+  base url             : $MM_BASE_URL
+  auto-compact window  : $MM_AUTO_COMPACT_WINDOW tokens
+  settings             : $CC_SETTINGS
+
+Restart Claude Code (start a new session) for env vars to apply.
+"@
+}
+
 function Invoke-Claude {
   Initialize-Dirs
   $state = Get-StateObject
@@ -477,6 +609,7 @@ function Show-Status {
   $switched = if ($state.switched_at) { [string] $state.switched_at } else { '-' }
   $orKey  = if (Test-Path $DC_OR_KEYFILE)  { 'yes' } else { 'no' }
   $zaiKey = if (Test-Path $DC_ZAI_KEYFILE) { 'yes' } else { 'no' }
+  $mmKey  = if (Test-Path $DC_MM_KEYFILE)  { 'yes' } else { 'no' }
 
   @"
 mode         : $($state.mode)
@@ -486,15 +619,16 @@ haiku model  : $(Format-Slot $haiku)
 switched_at  : $switched
 or  key      : $orKey  ($DC_OR_KEYFILE)
 zai key      : $zaiKey  ($DC_ZAI_KEYFILE)
+minimax key  : $mmKey  ($DC_MM_KEYFILE)
 settings     : $CC_SETTINGS
 "@
 
-  if ($state.mode -eq 'openrouter' -or $state.mode -eq 'zai') {
+  if ($state.mode -eq 'openrouter' -or $state.mode -eq 'zai' -or $state.mode -eq 'minimax') {
     $settings = Get-SettingsObject
     if ((Test-HasProperty $settings 'env') -and $null -ne $settings.env) {
       $shown = [ordered] @{}
       foreach ($p in $settings.env.PSObject.Properties) {
-        if ($p.Name -like 'ANTHROPIC_*' -or $p.Name -eq 'API_TIMEOUT_MS' -or $p.Name -eq 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC') {
+        if ($p.Name -like 'ANTHROPIC_*' -or $p.Name -eq 'API_TIMEOUT_MS' -or $p.Name -eq 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' -or $p.Name -eq 'CLAUDE_CODE_AUTO_COMPACT_WINDOW') {
           $val = $p.Value
           if ($p.Name -eq 'ANTHROPIC_AUTH_TOKEN') { $val = '***REDACTED***' }
           $shown[$p.Name] = $val
@@ -539,7 +673,15 @@ function Set-ApiKey {
       Save-ZaiKey -Key $key
       Write-Output "Saved Z.AI API key to $DC_ZAI_KEYFILE"
     }
-    default { throw "unknown target '$target' (use openrouter|zai)" }
+    'minimax' {
+      if (-not $key) {
+        if (-not (Test-Interactive)) { throw '--key required in non-interactive mode' }
+        $key = Read-SecretInput -Prompt 'Enter MiniMax API key'
+      }
+      Save-MmKey -Key $key
+      Write-Output "Saved MiniMax API key to $DC_MM_KEYFILE"
+    }
+    default { throw "unknown target '$target' (use openrouter|zai|minimax)" }
   }
 
   # Re-apply if currently active in that mode
@@ -554,6 +696,13 @@ function Set-ApiKey {
     $h = if ($state.haiku_model)  { [string] $state.haiku_model }  else { '' }
     Apply-ZaiEnv -Key $key -Opus $o -Sonnet $s -Haiku $h
     Write-Output 'Re-applied to settings.json (currently in zai mode).'
+  }
+  elseif ($target -eq 'minimax' -and $state.mode -eq 'minimax') {
+    $o = if ($state.opus_model)   { [string] $state.opus_model }   else { '' }
+    $s = if ($state.sonnet_model) { [string] $state.sonnet_model } else { '' }
+    $h = if ($state.haiku_model)  { [string] $state.haiku_model }  else { '' }
+    Apply-MinimaxEnv -Key $key -Opus $o -Sonnet $s -Haiku $h
+    Write-Output 'Re-applied to settings.json (currently in minimax mode).'
   }
 }
 
@@ -607,25 +756,46 @@ Note: z.ai server-side routing defaults to GLM-4.7, not GLM-5.1.
 Explicit defaults are applied so you always get the recommended models.
 "@
     }
-    default { throw "unknown target '$target' (use openrouter|zai)" }
+    'minimax' {
+      @"
+MiniMax models (pass the ID directly; aliases below expand to it):
+  MiniMax-M3[1m]    1M context, agentic coding + extended thinking (only 1M model)
+
+Aliases: minimax, minimax-m3, m3, minimax-m3-1m, 1m -> MiniMax-M3[1m]
+
+Default: all 3 slots (Opus/Sonnet/Haiku) = MiniMax-M3[1m].
+Keep it that way. CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 is set globally
+(not per-slot) whenever minimax mode is active -- mixing in a ~200K model
+(e.g. MiniMax-M2.5) on another slot risks a real context-overflow error
+instead of a graceful compact.
+
+Base URL: $MM_BASE_URL (international platform.minimax.io account/keys only;
+api.minimaxi.com is a separate China-only platform, not supported here).
+"@
+    }
+    default { throw "unknown target '$target' (use openrouter|zai|minimax)" }
   }
 }
 
 function Show-Usage {
   @"
-dcswitch — switch Claude Code between default (Anthropic), OpenRouter, and z.ai
+dcswitch — switch Claude Code between default (Anthropic), OpenRouter, z.ai, and MiniMax
 
 Commands:
   dcswitch claude
   dcswitch openrouter [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
                       [--model M  (legacy: applies to all 3 slots)]
   dcswitch zai        [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
+  dcswitch minimax    [--opus-model M] [--sonnet-model M] [--haiku-model M] [--key K]
   dcswitch status
-  dcswitch set-key [openrouter|zai] [--key K]
-  dcswitch list-models [openrouter|zai]
+  dcswitch set-key [openrouter|zai|minimax] [--key K]
+  dcswitch list-models [openrouter|zai|minimax]
 
 OpenRouter defaults: Opus=$OR_DEFAULT_OPUS, Sonnet=$OR_DEFAULT_SONNET, Haiku=$OR_DEFAULT_HAIKU
 Z.AI defaults: Opus=$ZAI_DEFAULT_OPUS, Sonnet=$ZAI_DEFAULT_SONNET, Haiku=$ZAI_DEFAULT_HAIKU
+MiniMax defaults: Opus=$MM_DEFAULT_OPUS, Sonnet=$MM_DEFAULT_SONNET, Haiku=$MM_DEFAULT_HAIKU
+  (sets CLAUDE_CODE_AUTO_COMPACT_WINDOW=$MM_AUTO_COMPACT_WINDOW; keep all 3 slots on a
+  [1m] model, see 'dcswitch list-models minimax')
 
 Storage:
   $DC_DIR
@@ -640,6 +810,7 @@ try {
   switch ($Command) {
     'openrouter'   { Invoke-OpenRouter -ArgList $Rest }
     'zai'          { Invoke-Zai        -ArgList $Rest }
+    'minimax'      { Invoke-Minimax    -ArgList $Rest }
     'claude'       { Invoke-Claude }
     'status'       { Show-Status }
     'set-key'      { Set-ApiKey  -ArgList $Rest }
