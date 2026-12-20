@@ -2,6 +2,8 @@
 
 Claude Code의 모델/엔드포인트를 한 명령으로 **Anthropic 기본(구독/API)** ↔ **OpenRouter** ↔ **z.ai (GLM)** ↔ **MiniMax (M3, 1M 컨텍스트)** 사이에서 전환하는 CLI. Linux / macOS / Windows 동일 UX. **터미널에서 실행하는 `claude` CLI 기준이며, Claude Desktop 앱에 내장된 Claude Code는 미지원입니다** (아래 [알려진 제약](#알려진-제약) 참고).
 
+Last updated: 2026-12-20
+
 ## 설치
 
 ### Linux / macOS
@@ -44,7 +46,7 @@ dcswitch.cmd set-key zai        --key <Z.AI key>
 ### 모드 전환
 
 ```bash
-# z.ai (GLM 모델, 서버 사이드 자동 매핑이 기본)
+# z.ai (GLM 모델, 슬롯별 기본값 적용)
 dcswitch zai
 
 # OpenRouter (코딩 가성비 균형 기본값)
@@ -73,31 +75,37 @@ dcswitch status
 ```
 $ dcswitch zai
 Enter Z.AI API key: ********
-Opus   model [server-side routing]: GLM-5.1
-Sonnet model [server-side routing]: ↵
-Haiku  model [server-side routing]: ↵
+Opus   model [glm-5.1]: ↵
+Sonnet model [glm-5-turbo]: ↵
+Haiku  model [glm-4.5-air]: ↵
 Switched to: z.ai
-  Opus   = GLM-5.1
-  Sonnet = (server-side routing)
-  Haiku  = (server-side routing)
+  Opus   = glm-5.1
+  Sonnet = glm-5-turbo
+  Haiku  = glm-4.5-air
 ```
 
 ```
 $ dcswitch openrouter
-Opus   model [z-ai/glm-5.1]:                  ↵
-Sonnet model [anthropic/claude-sonnet-4.6]:   ↵
-Haiku  model [z-ai/glm-4.5-air]:              ↵
+
+Opus   model:
+  1) z-ai/glm-5.1 (default)
+  2) z-ai/glm-4.7
+  3) anthropic/claude-opus-4.7
+  4) deepseek/deepseek-v4-flash
+  Choice [1]: ↵
 ```
+
+OpenRouter는 번호 메뉴로 묻습니다(Enter = 기본값, 번호 선택 또는 모델 ID 직접 입력).
 
 ### 기본값 (빈값/미지정 시 적용)
 
-| 슬롯 | OpenRouter | z.ai |
-|---|---|---|
-| Opus | `z-ai/glm-5.1` | (미설정 = 서버 사이드 라우팅) |
-| Sonnet | `anthropic/claude-sonnet-4.6` | (미설정 = 서버 사이드 라우팅) |
-| Haiku | `z-ai/glm-4.5-air` | (미설정 = 서버 사이드 라우팅) |
+| 슬롯 | OpenRouter | z.ai | MiniMax |
+|---|---|---|---|
+| Opus | `z-ai/glm-5.1` | `glm-5.1` | `MiniMax-M3[1m]` |
+| Sonnet | `anthropic/claude-sonnet-4.6` | `glm-5-turbo` | `MiniMax-M3[1m]` |
+| Haiku | `z-ai/glm-4.5-air` | `glm-4.5-air` | `MiniMax-M3[1m]` |
 
-**z.ai의 서버 사이드 라우팅이 기본인 이유**: z.ai 공식 install 스크립트(`claude_code_zai_env.sh`)와 동일한 동작이며, 이렇게 두면 z.ai 측에서 새로운 GLM 모델을 출시할 때 클라이언트 변경 없이 자동으로 반영됩니다. 명시 매핑이 필요한 사용자는 슬롯별로 모델을 직접 입력하면 됩니다.
+**z.ai 기본값**: z.ai의 서버 사이드 라우팅 기본 모델은 GLM-4.7이므로, 이 스크립트는 `glm-5.1` / `glm-5-turbo` / `glm-4.5-air`를 명시적으로 설정합니다. 슬롯을 빈 값으로 넘기면 해당 `ANTHROPIC_DEFAULT_*_MODEL`은 설정되지 않아 z.ai 서버 사이드 라우팅으로 동작합니다(z.ai 공식 install 스크립트와 동일한 동작).
 
 **MiniMax는 3슬롯 모두 `MiniMax-M3[1m]`가 기본** (MiniMax 공식 권장). `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`도 함께 설정되는데, 이 값은 슬롯별이 아니라 세션 전체에 적용되는 **전역 설정**이라 3슬롯을 서로 다른 컨텍스트 크기의 모델로 섞으면(예: Opus만 M3[1m], Sonnet/Haiku는 ~200K짜리 M2.5) 실제 컨텍스트 한도를 넘어서까지 compact가 안 걸려 API 에러가 날 수 있습니다. 기본값을 그대로 쓰는 걸 권장합니다.
 
@@ -111,14 +119,19 @@ dcswitch list-models minimax
 
 | OpenRouter alias | OpenRouter ID |
 |---|---|
-| `gemini-3.1-pro` | `google/gemini-3.1-pro-preview` |
-| `gpt-5.4` | `openai/gpt-5.4` |
-| `glm-5.1` | `z-ai/glm-5.1` |
-| `glm-4.5-air` | `z-ai/glm-4.5-air` |
+| `gemini-3.1-pro` (`gemini`) | `google/gemini-3.1-pro-preview` |
+| `gpt-5.4` (`gpt`, `gpt5`, `gpt5.4`) | `openai/gpt-5.4` |
+| `deepseek-v4-flash` (`deepseek-flash`) | `deepseek/deepseek-v4-flash` |
+| `deepseek-v4-pro` (`deepseek-pro`) | `deepseek/deepseek-v4-pro` |
+| `glm-5.1` (`glm`, `glm5`, `glm5.1`) | `z-ai/glm-5.1` |
+| `glm-5-turbo` | `z-ai/glm-5-turbo` |
+| `glm-4.7` | `z-ai/glm-4.7` |
+| `glm-4.7-flash` | `z-ai/glm-4.7-flash` |
+| `glm-4.5-air` (`glm-air`) | `z-ai/glm-4.5-air` |
 | `glm-4.6` | `z-ai/glm-4.6` |
-| `sonnet-4.6` | `anthropic/claude-sonnet-4.6` |
-| `opus-4.7` | `anthropic/claude-opus-4.7` |
-| `haiku-4.5` | `anthropic/claude-haiku-4.5` |
+| `sonnet-4.6` (`sonnet`) | `anthropic/claude-sonnet-4.6` |
+| `opus-4.7` (`opus`) | `anthropic/claude-opus-4.7` |
+| `haiku-4.5` (`haiku`) | `anthropic/claude-haiku-4.5` |
 | `vendor/model` | (그대로 사용) |
 
 z.ai는 alias 없이 모델 ID 직접 입력: `GLM-5.1`, `GLM-5-Turbo`, `GLM-4.7`, `GLM-4.5-Air`, `GLM-4.6`.
@@ -157,10 +170,10 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 | `ANTHROPIC_BASE_URL` | (제거) | `https://openrouter.ai/api` | `https://api.z.ai/api/anthropic` | `https://api.minimax.io/anthropic` |
 | `ANTHROPIC_AUTH_TOKEN` | (제거) | OpenRouter 키 | Z.AI 키 | MiniMax 키 |
 | `ANTHROPIC_API_KEY` | (제거) | `""` | (제거) | (제거) |
-| `ANTHROPIC_DEFAULT_OPUS_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
-| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | (제거) | 기본/명시값 | 명시 시만 | 기본/명시값 |
-| `ANTHROPIC_CUSTOM_MODEL_OPTION` | (제거) | Opus 값과 동일 | Opus 값과 동일(명시 시만) | Opus 값과 동일 |
+| `ANTHROPIC_DEFAULT_OPUS_MODEL` | (제거) | 기본/명시값 | 기본/명시값(빈 값이면 미설정) | 기본/명시값 |
+| `ANTHROPIC_DEFAULT_SONNET_MODEL` | (제거) | 기본/명시값 | 기본/명시값(빈 값이면 미설정) | 기본/명시값 |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | (제거) | 기본/명시값 | 기본/명시값(빈 값이면 미설정) | 기본/명시값 |
+| `ANTHROPIC_CUSTOM_MODEL_OPTION` | (제거) | Opus 값과 동일 | Opus 값과 동일(Opus가 빈 값이면 미설정) | Opus 값과 동일 |
 | `API_TIMEOUT_MS` | (제거) | (제거) | `3000000` | (제거) |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | (제거) | (제거) | `1` | (제거) |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | (제거) | (제거) | (제거) | `1000000` |
@@ -189,15 +202,36 @@ dcswitch openrouter --model glm-5.1   # 3슬롯 모두 동일 매핑 + deprecati
 | `~/.config/dual-claude/state.json` | 현재 모드 + per-slot 모델 + stash |
 | `~/.claude/settings.json` | Claude Code 설정 (스크립트가 일부 키만 수정) |
 
+## 저장소 구조
+
+| 경로 | 내용 |
+|---|---|
+| `bin/dcswitch` | bash 본체 (Linux/macOS) |
+| `bin/dcswitch.ps1` | PowerShell 본체 (Windows) |
+| `bin/dcswitch.cmd` | PowerShell 실행 정책을 우회해 `.ps1`을 호출하는 Windows cmd 래퍼 |
+| `tests/test_dcswitch.sh` | 샌드박스 HOME에서 실행하는 테스트 스크립트 |
+| `.claude/` | Claude Code 명령·훅·규칙·스킬·도구 설정 |
+| `.learnings/` | 작업 중 얻은 학습·분석 기록 |
+| `.research/` | 라우팅·인증·이식 관련 조사 문서 |
+| `docs/plans/` | 설계·이식 계획 문서 |
+| `CLAUDE.md` | 프로젝트 에이전트 규칙 요약 |
+| `chat_log.xml` | 참고용 대화 로그 |
+
 ## 다른 호스트로 이식
 
 스크립트는 사용자 단위(`~/.claude/`, `~/.config/dual-claude/`)에서 동작하므로 한 호스트에 한 번 설치하면 그 사용자의 **모든 Claude Code 프로젝트**에 자동 적용됩니다.
+
+## 요구사항 및 주의사항
+
+- Linux/macOS: `bash`와 `jq`가 필요합니다. Windows: PowerShell 5.1 이상(Windows 10 이후 기본 탑재)이면 되고 `jq`는 필요 없습니다.
+- `dcswitch`는 `~/.claude/settings.json`의 일부 `env` 키만 수정합니다. 변경 사항은 새 Claude Code 세션부터 적용됩니다.
+- Windows PowerShell에서는 `.ps1` 직접 실행이 실행 정책에 막히므로 `dcswitch.cmd`로 실행해야 합니다.
 
 ## 알려진 제약
 
 - 비-Anthropic 모델(GPT/Gemini/GLM)은 Tool use, Thinking 블록 호환성에 일부 제약이 있을 수 있습니다 ([OpenRouter 안내](https://openrouter.ai/docs/guides/coding-agents/claude-code-integration)).
 - `ANTHROPIC_BASE_URL`이 비-Anthropic 호스트로 지정되면 MCP Tool Search가 기본 비활성화됩니다.
-- z.ai 측이 새 GLM 모델을 추가해도 사용자가 명시 매핑을 했다면 자동 반영되지 않습니다. **z.ai 공식 권고**: 가능하면 슬롯을 비워 서버 사이드 라우팅에 맡기세요.
+- z.ai 모드는 기본적으로 `glm-5.1`/`glm-5-turbo`/`glm-4.5-air`를 명시 설정하므로, z.ai 측이 새 GLM 모델을 추가해도 자동 반영되지 않습니다. 자동 반영을 원하면 슬롯을 빈 값으로 두어 서버 사이드 라우팅을 쓰세요 (z.ai 기본 라우팅은 GLM-4.7).
 - MiniMax는 `platform.minimax.io`(국제 플랫폼) 계정/키 전용입니다. `api.minimaxi.com`(중국 본토 전용, 별도 계정·결제 체계)은 지원하지 않습니다.
 - MiniMax의 `/anthropic` 엔드포인트가 M3의 컨텍스트 창을 200K로 잘못 보고하는 알려진 버그가 있어([MiniMax-AI/MiniMax-M2.7#46](https://github.com/MiniMax-AI/MiniMax-M2.7/issues/46)) `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`으로 우회합니다. 이 값은 세션 전역 설정이라, 3슬롯을 다른 컨텍스트 크기 모델로 섞으면 위험합니다 (위 "기본값" 섹션 참고).
 - **Claude Desktop 앱(내장 Claude Code / 에이전트 모드)은 미지원입니다.** Desktop 앱이 provider-routing env(`ANTHROPIC_BASE_URL` 등)를 구독 OAuth 보호 목적으로 자체 관리·override하는 것으로 확인되어, `settings.json`을 고쳐도 반영되지 않습니다. 터미널에서 실행하는 `claude` CLI에서만 정상 동작합니다.
